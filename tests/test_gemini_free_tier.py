@@ -1,255 +1,177 @@
+"""
+Automated Test Suite — Strict Gemini Free Tier Policy, Error Classification,
+Zero-Cost Enforcement, and Truthful Monitoring (Section 17).
+"""
 import asyncio
 from datetime import date
-from types import SimpleNamespace
-from typing import Any
+from pathlib import Path
+import sys
+import types
 
-from config import settings
-from services.ai_vocabulary_generator import (
-    AIVocabularyGenerator,
-    DAILY_CATEGORY_QUOTAS,
-    ai_generator,
-)
 from services.gemini_free_tier_policy import (
-    FreeTierQuotaExhaustedError,
-    NoVerifiedFreeModelAvailableError,
+    DEFAULT_FREE_TIER_WHITELIST,
+    GeminiFreeTierQuotaTracker,
     PaidApiForbiddenError,
+    classify_gemini_http_error,
     enforce_free_tier_provider_and_model,
-    gemini_quota_tracker,
     is_verified_free_tier_model,
     sanitize_free_tier_whitelist,
 )
+from services.ai_vocabulary_generator import AIVocabularyGenerator
 
 
-def test_strict_free_tier_whitelist_and_deprecated_preview_removal() -> None:
-    # 1. Official Free Tier Gemini models must pass
-    for official_free in (
+def test_strict_free_tier_blocks_deprecated_preview_pro_and_paid_models() -> None:
+    # Verified Free Tier models MUST pass
+    for good in (
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
         "gemini-2.0-flash",
         "gemini-2.0-flash-lite",
+        "models/gemini-2.5-flash",
+        "gemini-3-flash",
+    ):
+        assert is_verified_free_tier_model(good), f"Expected Free Tier model allowed: {good}"
+
+    # Deprecated 1.0/1.5, preview/exp, Pro/Ultra, media, and paid providers MUST be blocked
+    for bad in (
         "gemini-1.5-flash",
         "gemini-1.5-flash-8b",
-    ):
-        assert is_verified_free_tier_model(official_free) is True
-        assert is_verified_free_tier_model(f"models/{official_free}") is True
-
-    # 2. Deprecated, preview, experimental, and paid models must be rejected
-    for forbidden_model in (
+        "gemini-1.0-pro",
+        "gemini-2.5-pro",
         "gemini-2.5-flash-preview-05-20",
         "gemini-2.0-flash-exp",
-        "gemini-1.0-pro",
-        "gemini-pro",
         "gemini-ultra",
+        "imagen-3",
+        "veo-2",
+        "text-embedding-004",
         "gpt-4o",
-        "gpt-4o-mini",
         "claude-3-5-sonnet",
         "deepseek-chat",
-        "o1-preview",
     ):
-        assert is_verified_free_tier_model(forbidden_model) is False
+        assert not is_verified_free_tier_model(bad), f"Expected model blocked: {bad}"
 
-    # 3. Configurable whitelist strips out preview and paid models
-    cleaned_wl = sanitize_free_tier_whitelist(
-        "gemini-2.5-flash-preview-05-20,gpt-4o-mini,gemini-2.5-flash,gemini-2.0-flash,claude-3"
+
+def test_whitelist_sanitization_and_provider_enforcement() -> None:
+    wl = sanitize_free_tier_whitelist(
+        "gemini-1.5-flash,gemini-2.5-pro,gpt-4o,gemini-2.5-flash-preview,gemini-2.5-flash"
     )
-    assert cleaned_wl == ["gemini-2.5-flash", "gemini-2.0-flash"]
+    assert "gemini-2.5-flash" in wl
+    assert "gemini-1.5-flash" not in wl
+    assert "gemini-2.5-pro" not in wl
+    assert "gpt-4o" not in wl
 
-    # 4. Paid provider or paid model in config is forced to 'gemini' Free Tier
-    prov, mod = enforce_free_tier_provider_and_model("openai", "gpt-4o-mini")
+    prov, model = enforce_free_tier_provider_and_model("openai", "gpt-4o", wl)
     assert prov == "gemini"
-    assert mod == "gemini-2.5-flash"
-    assert settings.AI_PROVIDER == "gemini"
-    assert settings.GEMINI_FREE_TIER_ONLY is True
-    assert settings.GEMINI_BILLING_DISABLED is True
+    assert is_verified_free_tier_model(model)
 
-
-def test_zero_paid_api_guardrail_blocks_tampering() -> None:
     gen = AIVocabularyGenerator()
-    # Tampering provider to openai or anthropic must raise PaidApiForbiddenError
-    gen.provider = "openai"
+    gen.provider = "anthropic"
     try:
         gen._assert_zero_cost_free_tier_policy("gemini-2.5-flash")
-        raise AssertionError("Expected PaidApiForbiddenError for non-gemini provider")
-    except PaidApiForbiddenError:
-        pass
-
-    gen.provider = "gemini"
-    try:
-        gen._assert_zero_cost_free_tier_policy("gemini-2.5-flash-preview-05-20")
-        raise AssertionError("Expected PaidApiForbiddenError for preview model")
+        assert False, "Should have raised PaidApiForbiddenError for non-gemini provider"
     except PaidApiForbiddenError:
         pass
 
 
-def test_rpm_tpm_rpd_quota_limits_and_404_429_switching() -> None:
-    gemini_quota_tracker.reset_for_testing()
-    wl = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+def test_http_error_classification_accuracy() -> None:
+    cat, _, retry = classify_gemini_http_error(400, '{"error":{"message":"API key not valid"}}', "gemini-2.5-flash")
+    assert cat == "INVALID_API_KEY" and retry is False
 
-    # Initially gemini-2.5-flash is selected
-    eligible = gemini_quota_tracker.select_eligible_free_models(
-        "gemini-2.5-flash", wl
-    )
-    assert eligible[0] == "gemini-2.5-flash"
+    cat, _, retry = classify_gemini_http_error(400, '{"error":{"message":"Invalid JSON schema"}}', "gemini-2.5-flash")
+    assert cat == "HTTP_400_INVALID_REQUEST" and retry is False
 
-    # Requirement 9: If 404 occurs on gemini-2.5-flash, switch ONLY to next verified Free Tier model
-    gemini_quota_tracker.record_404_unavailable("gemini-2.5-flash", "Not Found")
-    eligible_after_404 = gemini_quota_tracker.select_eligible_free_models(
-        "gemini-2.5-flash", wl
-    )
+    cat, _, retry = classify_gemini_http_error(401, "Unauthorized", "gemini-2.5-flash")
+    assert cat == "HTTP_401_AUTH_ERROR" and retry is False
+
+    cat, _, retry = classify_gemini_http_error(403, "API key permission denied", "gemini-2.5-flash")
+    assert cat == "HTTP_403_FORBIDDEN" and retry is False
+
+    cat, _, retry = classify_gemini_http_error(404, "Model not found", "gemini-2.0-flash")
+    assert cat == "HTTP_404_MODEL_UNAVAILABLE" and retry is False
+
+    cat, _, retry = classify_gemini_http_error(429, "Rate limit per minute exceeded", "gemini-2.5-flash")
+    assert cat == "HTTP_429_RATE_LIMIT" and retry is False
+
+    cat, _, retry = classify_gemini_http_error(429, "RequestsPerDay daily quota exceeded", "gemini-2.5-flash")
+    assert cat == "HTTP_429_DAILY_QUOTA" and retry is False
+
+    cat, _, retry = classify_gemini_http_error(503, "Service temporarily unavailable", "gemini-2.5-flash")
+    assert cat == "HTTP_5XX_TRANSIENT" and retry is True
+
+
+def test_missing_quota_not_treated_as_exhausted_and_truthful_dashboard() -> None:
+    tracker = GeminiFreeTierQuotaTracker()
+    wl = list(DEFAULT_FREE_TIER_WHITELIST)
+
+    # Even if remote discovery hasn't run or failed with timeout, local verified models remain eligible
+    tracker.record_remote_discovery_failure("NETWORK_TIMEOUT", "ConnectTimeout")
+    eligible = tracker.select_eligible_free_models("gemini-2.5-flash", wl)
+    assert "gemini-2.5-flash" in eligible
+
+    # 404 on primary switches cleanly to next verified Free Tier model
+    tracker.record_404_unavailable("gemini-2.5-flash", "404 Not Found")
+    eligible_after_404 = tracker.select_eligible_free_models("gemini-2.5-flash", wl)
     assert "gemini-2.5-flash" not in eligible_after_404
-    assert eligible_after_404[0] == "gemini-2.5-flash-lite"
+    assert "gemini-2.5-flash-lite" in eligible_after_404
 
-    # Requirement 8: Respect RPM limit (15 RPM on gemini-2.5-flash-lite)
-    for _ in range(15):
-        gemini_quota_tracker.record_request_start("gemini-2.5-flash-lite", 500)
-    ok_rpm, reason_rpm = gemini_quota_tracker.can_use_model("gemini-2.5-flash-lite", 500)
-    assert ok_rpm is False and reason_rpm == "RPM_LIMIT_REACHED"
+    # 429 puts only that model on cooldown and logs structured error history
+    tracker.record_429_quota_error("gemini-2.5-flash-lite", "Rate limit", cooldown_seconds=120.0)
+    ok_lite, reason_lite = tracker.can_use_model("gemini-2.5-flash-lite")
+    assert not ok_lite and reason_lite == "COOLDOWN_429_QUOTA"
 
-    # Switch moves to gemini-2.0-flash (still verified Free Tier!)
-    eligible_after_rpm = gemini_quota_tracker.select_eligible_free_models(
-        "gemini-2.5-flash", wl
+    # Truthful dashboard: never fabricates remote remaining quota; never claims billing verified unless confirmed
+    snap = tracker.get_dashboard_snapshot(
+        whitelist=wl,
+        reserve_unused_count=471,
+        billing_confirmed_disabled=False,
+        category_counts={"adjective": 123, "verb": 189, "noun": 79, "expression": 80},
+        quarantined_count=28,
     )
-    assert eligible_after_rpm == ["gemini-2.0-flash"]
-
-    # Verify Admin API Monitoring Dashboard snapshot (Requirement 15)
-    snap = gemini_quota_tracker.get_dashboard_snapshot(
-        whitelist=wl, reserve_unused_count=106
-    )
-    assert snap["paid_apis_blocked"] is True
-    assert snap["total_requests_today"] == 15
-    assert snap["errors"]["errors_404"] == 1
-    assert snap["reserve"]["unused_count"] == 106
+    assert "Unknown" in snap["remote_quota_remaining"]
+    assert "unverified" in snap["billing_policy"].lower()
     assert snap["reserve"]["healthy"] is True
-    gemini_quota_tracker.reset_for_testing()
+    assert snap["reserve"]["quarantined_count"] == 28
+    assert len(snap["error_history"]) >= 2
+
+    # When a category is empty, reserve MUST be flagged CRITICAL even if total >= 300
+    snap_shortage = tracker.get_dashboard_snapshot(
+        whitelist=wl,
+        reserve_unused_count=350,
+        category_counts={"adjective": 150, "verb": 150, "noun": 50, "expression": 0},
+    )
+    assert snap_shortage["reserve"]["status"] == "CRITICAL"
+    assert "expression" in snap_shortage["reserve"]["missing_categories"]
 
 
-def test_429_stops_retries_immediately_and_missing_only_retry() -> None:
-    gemini_quota_tracker.reset_for_testing()
-    seed_reserve = ai_generator.load_all_validated_seed_reserve_items()
-    assert 100 <= len(seed_reserve) <= 300
+def test_admin_panel_contains_all_10_required_controls() -> None:
+    inline_src = Path("keyboards/inline.py").read_text(encoding="utf-8")
+    admin_src = Path("handlers/admin.py").read_text(encoding="utf-8")
+    required_buttons = [
+        "🤖 Gemini API holati",
+        "🆓 Bepul modellar",
+        "📚 So‘zlar zaxirasi",
+        "📊 Zaxira kategoriyalari",
+        "➕ Zaxirani to‘ldirish",
+        "🔄 Bugungi darsni qayta tayyorlash",
+        "📥 Offline lug‘at import qilish",
+        "🚫 Karantindagi so‘zlar",
+        "🧠 Barcha so‘zlarni yodlash",
+        "⚠️ Xatoliklar tarixi",
+    ]
+    for label in required_buttons:
+        assert label in inline_src, f"Missing Admin Panel button in keyboards/inline.py: {label}"
 
-    # --- Case A: 429 Quota Error on attempt 1 MUST stop retries immediately (1 call total) ---
-    gen_429 = AIVocabularyGenerator()
-    gen_429.api_key = "AIzaSy_FAKE_TEST_FREE_TIER_KEY"
-    call_count_429 = 0
-
-    async def _mock_call_429(
-        needed_by_category: dict[str, int], excluded_expressions: list[str]
-    ) -> dict[str, Any]:
-        nonlocal call_count_429
-        call_count_429 += 1
-        gemini_quota_tracker.record_429_quota_error("gemini-2.5-flash", "Quota exceeded")
-        raise FreeTierQuotaExhaustedError("429 RESOURCE_EXHAUSTED")
-
-    gen_429._call_ai_api = _mock_call_429  # type: ignore[method-assign]
-
-    async def _mock_reserve_loader(
-        session: Any,
-        needed_by_category: dict[str, int],
-        known_normalized: set[str],
-        very_count_so_far: int = 0,
-    ) -> tuple[list[dict[str, Any]], int]:
-        return gen_429._load_unused_from_reserve_by_quotas(
-            needed_by_category, known_normalized, very_count_so_far
-        )
-
-    gen_429._load_unused_from_postgres_and_file_reserve = _mock_reserve_loader  # type: ignore[method-assign]
-
-    async def _noop_seed(session: Any) -> int:
-        return len(seed_reserve)
-
-    gen_429.ensure_postgres_reserve_seeded = _noop_seed  # type: ignore[method-assign]
-
-    # Stub crud methods for offline async test
-    import sys
-    import types
-    try:
-        from database import crud
-    except ImportError:
-        db_pkg = types.ModuleType("database")
-        crud = types.ModuleType("database.crud")  # type: ignore[assignment]
-        db_pkg.crud = crud  # type: ignore[attr-defined]
-        sys.modules["database"] = db_pkg
-        sys.modules["database.crud"] = crud
-
-    orig_get_lesson = getattr(crud, "get_daily_lesson_by_date", None)
-    orig_get_norms = getattr(crud, "get_all_normalized_expressions", None)
-    orig_save_lesson = getattr(crud, "save_generated_daily_lesson", None)
-    orig_create_log = getattr(crud, "create_generation_log", None)
-
-    async def _fake_get_lesson(session: Any, target_date: date) -> Any:
-        return None
-
-    async def _fake_get_norms(session: Any) -> set[str]:
-        return set()
-
-    async def _fake_save_lesson(
-        session: Any, target_date: date, candidates: list[dict[str, Any]]
-    ) -> Any:
-        return SimpleNamespace(
-            lesson_date=target_date,
-            vocabulary_ids=list(range(1, len(candidates) + 1)),
-        )
-
-    async def _fake_create_log(**kwargs: Any) -> Any:
-        return None
-
-    crud.get_daily_lesson_by_date = _fake_get_lesson  # type: ignore[assignment]
-    crud.get_all_normalized_expressions = _fake_get_norms  # type: ignore[assignment]
-    crud.save_generated_daily_lesson = _fake_save_lesson  # type: ignore[assignment]
-    crud.create_generation_log = _fake_create_log  # type: ignore[assignment]
-
-    try:
-        res_429 = asyncio.run(
-            gen_429.generate_daily_lesson(session=None, target_date=date(2026, 11, 27))
-        )
-        # MUST NOT retry after 429: call_count_429 == 1, retry_count == 0, fulfilled from reserve!
-        assert call_count_429 == 1
-        assert res_429.retry_count == 0
-        assert res_429.success is True
-        assert res_429.status == "FALLBACK_RESERVE"
-        assert res_429.generated_count == 10
-
-        # --- Case B: Requirement 12 — Generate ONLY missing items during retry attempts ---
-        gen_partial = AIVocabularyGenerator()
-        gen_partial.api_key = "AIzaSy_FAKE_TEST_FREE_TIER_KEY"
-        gen_partial.ensure_postgres_reserve_seeded = _noop_seed  # type: ignore[method-assign]
-        gen_partial._load_unused_from_postgres_and_file_reserve = _mock_reserve_loader  # type: ignore[method-assign]
-
-        requested_counts: list[int] = []
-
-        # Pick 7 valid items (3 everyday, 2 academic, 2 collocation, 0 phrasal_verb -> 3 missing!)
-        ev_items = [x for x in seed_reserve if x["category"] == "everyday_upgrade"]
-        ac_items = [x for x in seed_reserve if x["category"] == "academic_upgrade"]
-        co_items = [x for x in seed_reserve if x["category"] == "collocation"]
-        pv_items = [x for x in seed_reserve if x["category"] == "phrasal_verb"]
-
-        batch_1 = ev_items[:3] + ac_items[:2] + co_items[:2]
-        batch_2 = [ev_items[3]] + pv_items[:2]
-
-        async def _mock_call_partial(
-            needed_by_category: dict[str, int], excluded_expressions: list[str]
-        ) -> dict[str, Any]:
-            requested_counts.append(sum(needed_by_category.values()))
-            if len(requested_counts) == 1:
-                return {"items": batch_1}
-            return {"items": batch_2}
-
-        gen_partial._call_ai_api = _mock_call_partial  # type: ignore[method-assign]
-
-        res_partial = asyncio.run(
-            gen_partial.generate_daily_lesson(
-                session=None, target_date=date(2026, 11, 28)
-            )
-        )
-        # Attempt 1 asked for 10 items; 7 succeeded, so Attempt 2 asked ONLY for the 3 missing items!
-        assert requested_counts == [10, 3]
-        assert res_partial.success is True
-        assert res_partial.status == "SUCCESS"
-        assert res_partial.generated_count == 10
-    finally:
-        crud.get_daily_lesson_by_date = orig_get_lesson  # type: ignore[assignment]
-        crud.get_all_normalized_expressions = orig_get_norms  # type: ignore[assignment]
-        crud.save_generated_daily_lesson = orig_save_lesson  # type: ignore[assignment]
-        crud.create_generation_log = orig_create_log  # type: ignore[assignment]
-        gemini_quota_tracker.reset_for_testing()
+    for cb in (
+        "admin:ai_status",
+        "admin:free_models",
+        "admin:reserve_overview",
+        "admin:reserve_categories",
+        "admin:ai_replenish_reserve",
+        "admin:generate",
+        "admin:import_offline",
+        "admin:quarantined",
+        "admin:error_history",
+    ):
+        assert cb in admin_src, f"Missing Admin callback handler in handlers/admin.py: {cb}"

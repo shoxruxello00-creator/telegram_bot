@@ -307,7 +307,7 @@ def get_admin_panel_keyboard(
     rows: list[list[InlineKeyboardButton]] = [
         [
             InlineKeyboardButton(
-                i18n.t("admin_lib_menu", lang=lang),
+                "🧠 Barcha so‘zlarni yodlash",
                 callback_data="adm_lib:home",
             )
         ],
@@ -316,6 +316,44 @@ def get_admin_panel_keyboard(
                 "📝 MOCK TEST BOSHQARUVI",
                 callback_data="adm_mock:home",
             )
+        ],
+        [
+            InlineKeyboardButton(
+                "🤖 Gemini API holati", callback_data="admin:ai_status"
+            ),
+            InlineKeyboardButton(
+                "🆓 Bepul modellar", callback_data="admin:free_models"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "📚 So‘zlar zaxirasi", callback_data="admin:reserve_overview"
+            ),
+            InlineKeyboardButton(
+                "📊 Zaxira kategoriyalari", callback_data="admin:reserve_categories"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "➕ Zaxirani to‘ldirish", callback_data="admin:ai_replenish_reserve"
+            ),
+            InlineKeyboardButton(
+                "📥 Offline lug‘at import qilish", callback_data="admin:import_offline"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔄 Bugungi darsni qayta tayyorlash",
+                callback_data="admin:generate",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🚫 Karantindagi so‘zlar", callback_data="admin:quarantined"
+            ),
+            InlineKeyboardButton(
+                "⚠️ Xatoliklar tarixi", callback_data="admin:error_history"
+            ),
         ],
         [
             InlineKeyboardButton(
@@ -328,7 +366,7 @@ def get_admin_panel_keyboard(
                 "🎁 Referral boshqaruvi", callback_data="admin:referrals"
             ),
             InlineKeyboardButton(
-                "🤖 AI Generator holati", callback_data="admin:ai_status"
+                "📅 Bugungi dars", callback_data="admin:today_lesson"
             ),
         ],
         [
@@ -336,21 +374,12 @@ def get_admin_panel_keyboard(
                 "📚 Barcha vocabulary", callback_data="admin:vocab:1"
             ),
             InlineKeyboardButton(
-                "📅 Bugungi dars", callback_data="admin:today_lesson"
-            ),
-        ],
-        [
-            InlineKeyboardButton(
                 "📊 Bot statistikasi", callback_data="admin:stats"
             ),
-            InlineKeyboardButton(
-                "👥 Foydalanuvchilar", callback_data="admin:users"
-            ),
         ],
         [
             InlineKeyboardButton(
-                "🔄 Yangi darsni generatsiya qilish",
-                callback_data="admin:generate",
+                "👥 Foydalanuvchilar", callback_data="admin:users"
             ),
             InlineKeyboardButton(
                 "⚙️ Sozlamalar", callback_data="admin:settings"

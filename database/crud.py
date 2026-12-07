@@ -13,6 +13,7 @@ from database.models import (
     Broadcast,
     BroadcastRecipient,
     DailyLesson,
+    DailyLessonDraft,
     DailyLessonItem,
     GenerationLog,
     Referral,
@@ -23,6 +24,7 @@ from database.models import (
     UserLearnedWord,
     UserSettings,
     Vocabulary,
+    VocabularyArchive,
     VocabularyReserve,
 )
 
@@ -243,9 +245,19 @@ async def get_all_active_users_with_settings(
 
 
 async def get_all_normalized_expressions(session: AsyncSession) -> set[str]:
-    stmt = select(Vocabulary.normalized_expression)
-    result = await session.execute(stmt)
-    return {row[0] for row in result.all() if row[0]}
+    """
+    Return ALL historically used/archived normalized expressions from BOTH
+    `vocabulary` and permanent `vocabulary_archive` so historical words are
+    NEVER republished as new daily vocabulary.
+    """
+    stmt_v = select(Vocabulary.normalized_expression)
+    res_v = {row[0] for row in (await session.execute(stmt_v)).all() if row[0]}
+    try:
+        stmt_a = select(VocabularyArchive.normalized_expression)
+        res_a = {row[0] for row in (await session.execute(stmt_a)).all() if row[0]}
+    except Exception:
+        res_a = set()
+    return res_v | res_a
 
 
 async def get_daily_lesson_by_date(
@@ -304,6 +316,12 @@ async def save_generated_daily_lesson(
             example_ru=item["example_ru"],
             cefr_level=item["cefr_level"],
             category=item["category"],
+            part_of_speech=item.get("part_of_speech") or item["category"],
+            speaking_example_en=item.get("speaking_example_en"),
+            writing_example_en=item.get("writing_example_en") or item["example_en"],
+            usage_explanation=item.get("usage_explanation") or item.get("ielts_usage"),
+            contextual_restrictions=item.get("contextual_restrictions"),
+            publication_status="published",
             ielts_usage=item.get("ielts_usage", "Writing Task 2 & Speaking Part 3"),
             source_name=item.get("source_name", "Cambridge Dictionary"),
             source_url=item.get("source_url"),
@@ -358,9 +376,10 @@ async def ensure_vocabulary_reserve_seeded(
     session: AsyncSession, seed_items: list[dict[str, Any]]
 ) -> int:
     """
-    Idempotently seed PostgreSQL `vocabulary_reserve` from validated seed items.
-    Marks items already present in `vocabulary` as `is_used=True`.
-    Returns current count of unused reserve items in PostgreSQL.
+    Idempotently seed PostgreSQL `vocabulary_reserve` from validated offline/seed items.
+    Checks BOTH `vocabulary` and `vocabulary_archive` so historical words are never
+    re-offered as unused reserve.
+    Returns current count of ELIGIBLE (unused & non-quarantined) reserve items.
     """
     used_norms = await get_all_normalized_expressions(session)
     existing_res_stmt = select(VocabularyReserve.normalized_expression)
@@ -387,10 +406,16 @@ async def ensure_vocabulary_reserve_seeded(
                 example_uz=item["example_uz"],
                 example_ru=item["example_ru"],
                 cefr_level=item.get("cefr_level", "B2–C1"),
-                category=item.get("category", "everyday_upgrade"),
+                category=item.get("category", "adjective"),
+                part_of_speech=item.get("part_of_speech") or item.get("category", "adjective"),
+                speaking_example_en=item.get("speaking_example_en"),
+                writing_example_en=item.get("writing_example_en") or item["example_en"],
+                usage_explanation=item.get("usage_explanation") or item.get("ielts_usage"),
+                contextual_restrictions=item.get("contextual_restrictions"),
                 ielts_usage=item.get("ielts_usage", "Writing Task 2 & Speaking Part 3"),
                 source_name=item.get("source_name", "Cambridge Dictionary"),
                 source_url=item.get("source_url"),
+                source_type=item.get("source_type", "offline"),
                 quiz_question_uz=item.get("quiz_question_uz"),
                 quiz_question_ru=item.get("quiz_question_ru"),
                 quiz_question_en=item.get("quiz_question_en"),
@@ -400,12 +425,14 @@ async def ensure_vocabulary_reserve_seeded(
                 option_d=item["options"][3],
                 correct_option=item["correct_option"],
                 is_used=is_already_used,
+                is_quarantined=bool(item.get("is_quarantined", False)),
+                quarantine_reason=item.get("quarantine_reason"),
             )
         )
         existing_res_norms.add(norm)
         inserted += 1
 
-    # Sync is_used flag for any reserve items that were used in vocabulary
+    # Sync is_used flag for any reserve items that were used in vocabulary/archive
     if used_norms:
         await session.execute(
             update(VocabularyReserve)
@@ -423,10 +450,100 @@ async def ensure_vocabulary_reserve_seeded(
 
 
 async def get_unused_reserve_count(session: AsyncSession) -> int:
+    """Count ONLY eligible (unused AND non-quarantined) reserve items."""
     stmt = select(func.count(VocabularyReserve.id)).where(
-        VocabularyReserve.is_used.is_(False)
+        VocabularyReserve.is_used.is_(False),
+        VocabularyReserve.is_quarantined.is_(False),
     )
     return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+async def get_reserve_detailed_stats(session: AsyncSession) -> dict[str, Any]:
+    """
+    Return exact live PostgreSQL counts for eligible unused reserve by category,
+    used reserve items, quarantined items, and per-category shortages.
+    """
+    eligible_stmt = (
+        select(VocabularyReserve.category, func.count(VocabularyReserve.id))
+        .where(
+            VocabularyReserve.is_used.is_(False),
+            VocabularyReserve.is_quarantined.is_(False),
+        )
+        .group_by(VocabularyReserve.category)
+    )
+    cat_counts: dict[str, int] = {
+        "adjective": 0,
+        "verb": 0,
+        "noun": 0,
+        "expression": 0,
+    }
+    other_eligible = 0
+    for cat, cnt in (await session.execute(eligible_stmt)).all():
+        c_key = (cat or "").lower().strip()
+        if c_key in cat_counts:
+            cat_counts[c_key] += int(cnt)
+        else:
+            other_eligible += int(cnt)
+
+    total_eligible = sum(cat_counts.values()) + other_eligible
+    used_count = int(
+        (
+            await session.execute(
+                select(func.count(VocabularyReserve.id)).where(
+                    VocabularyReserve.is_used.is_(True)
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    quarantined_count = int(
+        (
+            await session.execute(
+                select(func.count(VocabularyReserve.id)).where(
+                    VocabularyReserve.is_quarantined.is_(True)
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    total_all = int(
+        (await session.execute(select(func.count(VocabularyReserve.id)))).scalar_one()
+        or 0
+    )
+
+    days_available = min(
+        cat_counts["adjective"] // 3,
+        cat_counts["verb"] // 3,
+        cat_counts["noun"] // 2,
+        cat_counts["expression"] // 2,
+    )
+    missing_categories = [k for k, v in cat_counts.items() if v <= 0]
+
+    return {
+        "total_all": total_all,
+        "eligible_unused": total_eligible,
+        "used_count": used_count,
+        "quarantined_count": quarantined_count,
+        "category_counts": cat_counts,
+        "other_eligible": other_eligible,
+        "days_available_3322": days_available,
+        "missing_categories": missing_categories,
+        "target_words": getattr(settings, "RESERVE_TARGET_WORDS", 1000),
+        "low_threshold": getattr(settings, "RESERVE_LOW_THRESHOLD", 300),
+        "critical_threshold": getattr(settings, "RESERVE_CRITICAL_THRESHOLD", 100),
+    }
+
+
+async def get_quarantined_reserve_items(
+    session: AsyncSession, limit: int = 20
+) -> list[VocabularyReserve]:
+    stmt = (
+        select(VocabularyReserve)
+        .where(VocabularyReserve.is_quarantined.is_(True))
+        .order_by(desc(VocabularyReserve.id))
+        .limit(limit)
+    )
+    return list((await session.execute(stmt)).scalars().all())
 
 
 async def get_all_known_and_reserve_normalized_expressions(
@@ -439,9 +556,9 @@ async def get_all_known_and_reserve_normalized_expressions(
 
 
 async def save_items_to_postgres_reserve(
-    session: AsyncSession, items: list[dict[str, Any]]
+    session: AsyncSession, items: list[dict[str, Any]], source_type: str = "gemini_free"
 ) -> int:
-    """Save newly generated Free Tier reserve items into PostgreSQL `vocabulary_reserve`."""
+    """Save newly validated Free Tier or offline reserve items into PostgreSQL `vocabulary_reserve`."""
     known = await get_all_known_and_reserve_normalized_expressions(session)
     added = 0
     for item in items:
@@ -461,10 +578,16 @@ async def save_items_to_postgres_reserve(
                 example_uz=item["example_uz"],
                 example_ru=item["example_ru"],
                 cefr_level=item.get("cefr_level", "B2–C1"),
-                category=item.get("category", "everyday_upgrade"),
+                category=item.get("category", "adjective"),
+                part_of_speech=item.get("part_of_speech") or item.get("category", "adjective"),
+                speaking_example_en=item.get("speaking_example_en"),
+                writing_example_en=item.get("writing_example_en") or item["example_en"],
+                usage_explanation=item.get("usage_explanation") or item.get("ielts_usage"),
+                contextual_restrictions=item.get("contextual_restrictions"),
                 ielts_usage=item.get("ielts_usage", "Writing Task 2 & Speaking Part 3"),
                 source_name=item.get("source_name", "Cambridge Dictionary"),
                 source_url=item.get("source_url"),
+                source_type=item.get("source_type", source_type),
                 quiz_question_uz=item.get("quiz_question_uz"),
                 quiz_question_ru=item.get("quiz_question_ru"),
                 quiz_question_en=item.get("quiz_question_en"),
@@ -474,6 +597,7 @@ async def save_items_to_postgres_reserve(
                 option_d=item["options"][3],
                 correct_option=item["correct_option"],
                 is_used=False,
+                is_quarantined=False,
             )
         )
         known.add(norm)
@@ -485,13 +609,66 @@ async def save_items_to_postgres_reserve(
 
 async def fetch_unused_from_postgres_reserve(
     session: AsyncSession,
+    include_quarantined: bool = False,
 ) -> list[VocabularyReserve]:
-    stmt = (
-        select(VocabularyReserve)
-        .where(VocabularyReserve.is_used.is_(False))
-        .order_by(VocabularyReserve.id)
-    )
+    stmt = select(VocabularyReserve).where(VocabularyReserve.is_used.is_(False))
+    if not include_quarantined:
+        stmt = stmt.where(VocabularyReserve.is_quarantined.is_(False))
+    stmt = stmt.order_by(VocabularyReserve.id)
     return list((await session.execute(stmt)).scalars().all())
+
+
+# ==============================================================================
+# PARTIAL DAILY LESSON DRAFTS (PREVENTS DISCARDING 9/10 VALID ITEMS)
+# ==============================================================================
+
+
+async def get_daily_lesson_draft(
+    session: AsyncSession, target_date: date
+) -> DailyLessonDraft | None:
+    stmt = select(DailyLessonDraft).where(DailyLessonDraft.lesson_date == target_date)
+    return (await session.execute(stmt)).scalar_one_or_none()
+
+
+async def upsert_daily_lesson_draft(
+    session: AsyncSession,
+    target_date: date,
+    items: list[dict[str, Any]],
+    missing_categories: dict[str, int],
+    status: str = "partial",
+    last_error: str | None = None,
+) -> DailyLessonDraft:
+    draft = await get_daily_lesson_draft(session, target_date)
+    if draft is None:
+        draft = DailyLessonDraft(
+            lesson_date=target_date,
+            items_json=items,
+            missing_categories=missing_categories,
+            status=status,
+            last_error=last_error,
+            attempts=1,
+        )
+        session.add(draft)
+    else:
+        draft.items_json = items
+        draft.missing_categories = missing_categories
+        draft.status = status
+        draft.last_error = last_error
+        draft.attempts = int(draft.attempts or 0) + 1
+    await session.commit()
+    await session.refresh(draft)
+    return draft
+
+
+async def mark_daily_lesson_draft_published(
+    session: AsyncSession, target_date: date
+) -> None:
+    draft = await get_daily_lesson_draft(session, target_date)
+    if draft is not None:
+        draft.status = "published"
+        draft.missing_categories = {}
+        draft.last_error = None
+        await session.commit()
 
 
 async def get_vocabulary_paginated(

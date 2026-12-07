@@ -41,7 +41,15 @@ class Vocabulary(Base):
     example_uz: Mapped[str] = mapped_column(Text, nullable=False)
     example_ru: Mapped[str] = mapped_column(Text, nullable=False)
     cefr_level: Mapped[str] = mapped_column(String(32), nullable=False, default="B2–C1")
-    category: Mapped[str] = mapped_column(String(64), nullable=False, default="everyday_upgrade")
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="adjective")
+    part_of_speech: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    speaking_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    writing_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    usage_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    contextual_restrictions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    publication_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="published"
+    )
     ielts_usage: Mapped[str | None] = mapped_column(
         String(128), nullable=True, default="Writing Task 2 & Speaking Part 3"
     )
@@ -582,6 +590,14 @@ class VocabularyArchive(Base):
     category: Mapped[str] = mapped_column(
         String(64), nullable=False, default="everyday_upgrade", index=True
     )
+    part_of_speech: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    speaking_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    writing_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    usage_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    contextual_restrictions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    publication_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="published"
+    )
     original_generation_date: Mapped[date] = mapped_column(
         Date, nullable=False, index=True
     )
@@ -726,8 +742,13 @@ class VocabularyReserve(Base):
         String(32), nullable=False, default="B2–C1"
     )
     category: Mapped[str] = mapped_column(
-        String(64), nullable=False, default="everyday_upgrade", index=True
+        String(64), nullable=False, default="adjective", index=True
     )
+    part_of_speech: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    speaking_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    writing_example_en: Mapped[str | None] = mapped_column(Text, nullable=True)
+    usage_explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    contextual_restrictions: Mapped[str | None] = mapped_column(Text, nullable=True)
     ielts_usage: Mapped[str | None] = mapped_column(
         String(128), nullable=True, default="Writing Task 2 & Speaking Part 3"
     )
@@ -746,6 +767,13 @@ class VocabularyReserve(Base):
     is_used: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, index=True
     )
+    is_quarantined: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, index=True
+    )
+    quarantine_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="offline"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -755,6 +783,35 @@ class VocabularyReserve(Base):
 
     def get_options(self) -> list[str]:
         return [self.option_a, self.option_b, self.option_c, self.option_d]
+
+
+class DailyLessonDraft(Base):
+    """
+    Persists partially assembled daily lessons (e.g., 9/10 valid items) so that
+    valid vocabulary items are NEVER discarded and only the missing slot(s) are filled.
+    """
+
+    __tablename__ = "daily_lesson_drafts"
+    __table_args__ = (
+        UniqueConstraint("lesson_date", name="uq_daily_lesson_drafts_lesson_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    lesson_date: Mapped[date] = mapped_column(Date, nullable=False, unique=True, index=True)
+    items_json: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    missing_categories: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="partial")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
 
 
 # ==============================================================================
@@ -786,6 +843,11 @@ class MockTest(Base):
     )
     instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     preview_image_file_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    telegram_file_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    file_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="document"
+    )
+    file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_published: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, index=True
     )
@@ -909,5 +971,26 @@ class MockTestAdminLog(Base):
     action: Mapped[str] = mapped_column(String(64), nullable=False)
     details: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class MockTestDelivery(Base):
+    __tablename__ = "mock_test_deliveries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    mock_test_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("mock_tests.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    delivered_by: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    delivery_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="delivered"
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    delivered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

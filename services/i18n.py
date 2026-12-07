@@ -8,6 +8,26 @@ from config import SUPPORTED_LANGUAGES, settings
 LOCALES_DIR = Path(__file__).resolve().parent.parent / "locales"
 
 CATEGORY_LABELS: dict[str, dict[str, str]] = {
+    "adjective": {
+        "uz": "Advanced Adjective (Sifat)",
+        "ru": "Advanced Adjective (Прилагательное)",
+        "en": "Advanced Adjective",
+    },
+    "verb": {
+        "uz": "Advanced Verb (Fe'l)",
+        "ru": "Advanced Verb (Глагол)",
+        "en": "Advanced Verb",
+    },
+    "noun": {
+        "uz": "Advanced Noun (Ot)",
+        "ru": "Advanced Noun (Существительное)",
+        "en": "Advanced Noun",
+    },
+    "expression": {
+        "uz": "Academic Expression (Ibora)",
+        "ru": "Academic Expression (Выражение)",
+        "en": "Academic Expression",
+    },
     "everyday_upgrade": {
         "uz": "Everyday → Advanced",
         "ru": "Everyday → Advanced",
@@ -41,6 +61,10 @@ CATEGORY_LABELS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_IELTS_USAGE_BY_CATEGORY: dict[str, str] = {
+    "adjective": "IELTS Writing Task 2 & Speaking Part 3",
+    "verb": "IELTS Writing Task 2 & Speaking Part 3",
+    "noun": "IELTS Writing Task 2 & Academic Essays",
+    "expression": "IELTS Writing Task 2 & Speaking Part 3",
     "everyday_upgrade": "Writing Task 2 & Speaking Part 3",
     "academic_upgrade": "Writing Task 2 (Formal Essays)",
     "collocation": "Writing Task 2 & Speaking Part 3",

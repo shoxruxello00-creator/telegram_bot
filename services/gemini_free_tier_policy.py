@@ -1,7 +1,8 @@
 import json
 import logging
+import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,13 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 QUOTA_STATE_PATH = ROOT_DIR / "data" / ".gemini_free_tier_quota.json"
 
 # ==============================================================================
-# OFFICIAL GOOGLE AI STUDIO GEMINI FREE TIER MODELS & QUOTA LIMITS
-# Zero Cost Policy: Only models officially supporting Google AI Studio Free Tier.
-# Deprecated and preview models (e.g. gemini-2.5-flash-preview-05-20, gemini-pro,
-# gemini-1.0-pro, -exp) and paid-only providers (OpenAI, Anthropic, etc.) are blocked.
+# OFFICIAL GOOGLE AI STUDIO GEMINI FREE TIER MODELS (ZERO COST POLICY)
+# - Strictly ONLY verified Google AI Studio Free Tier Flash / Flash-Lite models.
+# - Deprecated 1.0 / 1.5 models, preview/experimental checkpoints, Pro/Ultra,
+#   media/embedding models, and all non-Google/paid API providers are strictly blocked.
+# - NOTE: Google AI Studio does NOT expose live remaining RPM/TPM/RPD quota via API.
+#   Values below are conservative local safety guardrails, NEVER authoritative remote
+#   remaining quota meters. Missing quota metadata is NEVER treated as quota exhaustion.
 # ==============================================================================
 
 OFFICIAL_GEMINI_FREE_TIER_SPECS: dict[str, dict[str, Any]] = {
@@ -24,21 +28,35 @@ OFFICIAL_GEMINI_FREE_TIER_SPECS: dict[str, dict[str, Any]] = {
         "tpm": 250_000,
         "rpd": 250,
         "tier": "FREE_TIER",
-        "description": "Gemini 2.5 Flash (Official Free Tier Primary)",
+        "description": "Gemini 2.5 Flash (Official Google AI Studio Free Tier)",
     },
     "gemini-2.5-flash-lite": {
         "rpm": 15,
         "tpm": 250_000,
         "rpd": 1000,
         "tier": "FREE_TIER",
-        "description": "Gemini 2.5 Flash-Lite (Official Free Tier High-Quota)",
+        "description": "Gemini 2.5 Flash-Lite (Official Google AI Studio Free Tier)",
+    },
+    "gemini-flash-latest": {
+        "rpm": 10,
+        "tpm": 250_000,
+        "rpd": 250,
+        "tier": "FREE_TIER",
+        "description": "Gemini Flash Latest Stable Alias (Official Free Tier)",
+    },
+    "gemini-flash-lite-latest": {
+        "rpm": 15,
+        "tpm": 250_000,
+        "rpd": 1000,
+        "tier": "FREE_TIER",
+        "description": "Gemini Flash-Lite Latest Stable Alias (Official Free Tier)",
     },
     "gemini-2.0-flash": {
         "rpm": 15,
         "tpm": 1_000_000,
         "rpd": 1500,
         "tier": "FREE_TIER",
-        "description": "Gemini 2.0 Flash (Official Free Tier Stable)",
+        "description": "Gemini 2.0 Flash (Official Free Tier Fallback)",
     },
     "gemini-2.0-flash-lite": {
         "rpm": 30,
@@ -47,28 +65,34 @@ OFFICIAL_GEMINI_FREE_TIER_SPECS: dict[str, dict[str, Any]] = {
         "tier": "FREE_TIER",
         "description": "Gemini 2.0 Flash-Lite (Official Free Tier Lightweight)",
     },
-    "gemini-1.5-flash": {
-        "rpm": 15,
-        "tpm": 1_000_000,
-        "rpd": 1500,
+    "gemini-3-flash": {
+        "rpm": 10,
+        "tpm": 250_000,
+        "rpd": 250,
         "tier": "FREE_TIER",
-        "description": "Gemini 1.5 Flash (Official Free Tier Fallback)",
+        "description": "Gemini 3 Flash (Official Free Tier when live)",
     },
-    "gemini-1.5-flash-8b": {
+    "gemini-3-flash-lite": {
         "rpm": 15,
-        "tpm": 1_000_000,
-        "rpd": 1500,
+        "tpm": 250_000,
+        "rpd": 1000,
         "tier": "FREE_TIER",
-        "description": "Gemini 1.5 Flash-8B (Official Free Tier Fallback)",
+        "description": "Gemini 3 Flash-Lite (Official Free Tier when live)",
     },
 }
 
 DEFAULT_FREE_TIER_WHITELIST: tuple[str, ...] = (
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-flash-lite-latest",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
+)
+
+# Strictly allow dynamic discovery ONLY for verified stable Free Tier Flash / Flash-Lite patterns
+_DYNAMIC_FREE_FLASH_RE = re.compile(
+    r"^gemini-(?:2\.0|2\.5|3(?:\.\d+)?)-flash(?:-lite)?(?:-\d{3})?$"
 )
 
 FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = (
@@ -76,7 +100,9 @@ FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "-exp",
     "experimental",
     "gemini-1.0",
+    "gemini-1.5",
     "gemini-pro",
+    "-pro",
     "ultra",
     "gpt-",
     "o1-",
@@ -89,6 +115,19 @@ FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "mixtral",
     "imagen",
     "veo",
+    "tts",
+    "audio",
+    "embedding",
+    "aqa",
+    "bison",
+    "gecko",
+    "robotics",
+    "computer-use",
+    "deep-research",
+    "live",
+    "thinking",
+    "learnlm",
+    "tuning",
 )
 
 FORBIDDEN_PAID_PROVIDERS: set[str] = {
@@ -103,6 +142,7 @@ FORBIDDEN_PAID_PROVIDERS: set[str] = {
     "azure",
     "bedrock",
     "vertex_paid",
+    "vertex",
 }
 
 
@@ -113,9 +153,31 @@ class PaidApiForbiddenError(RuntimeError):
 class FreeTierQuotaExhaustedError(RuntimeError):
     """Raised when HTTP 429 or local RPM/TPM/RPD Free Tier quota is reached."""
 
+    def __init__(self, message: str, is_daily_quota: bool = False) -> None:
+        super().__init__(message)
+        self.is_daily_quota = is_daily_quota
+
+
+class GeminiConfigurationError(RuntimeError):
+    """Raised on HTTP 400 / 401 / 403 / invalid API key (permanent config error; do NOT retry)."""
+
+    def __init__(self, message: str, error_code: str = "CONFIG_ERROR", http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+
+
+class GeminiTransientError(RuntimeError):
+    """Raised on HTTP 500/502/503/504 or network timeouts (eligible for bounded backoff)."""
+
+    def __init__(self, message: str, error_code: str = "TRANSIENT_ERROR", http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+
 
 class NoVerifiedFreeModelAvailableError(RuntimeError):
-    """Raised when no verified Free Tier model is available (all 404 or disabled)."""
+    """Raised when no verified Free Tier model is currently usable."""
 
 
 def normalize_gemini_model_name(raw_model: str) -> str:
@@ -125,11 +187,13 @@ def normalize_gemini_model_name(raw_model: str) -> str:
     return cleaned
 
 
-def is_verified_free_tier_model(model_name: str) -> bool:
+def is_verified_free_tier_model(model_name: str, allow_dynamic_verified: bool = True) -> bool:
     """
     Strictly verify that `model_name`:
-    1. Does NOT contain any deprecated, preview, experimental, or paid model substring.
-    2. Is an official Google AI Studio Free Tier model in `OFFICIAL_GEMINI_FREE_TIER_SPECS`.
+    1. Does NOT contain any deprecated (1.0/1.5), preview, experimental, pro/ultra,
+       media, embedding, or paid-provider substring.
+    2. Is either in `OFFICIAL_GEMINI_FREE_TIER_SPECS` or matches a strict verified
+       stable Flash / Flash-Lite Free Tier pattern discovered from `/v1beta/models`.
     """
     norm = normalize_gemini_model_name(model_name)
     if not norm:
@@ -137,13 +201,110 @@ def is_verified_free_tier_model(model_name: str) -> bool:
     for forbidden in FORBIDDEN_MODEL_SUBSTRINGS:
         if forbidden in norm:
             return False
-    return norm in OFFICIAL_GEMINI_FREE_TIER_SPECS
+    if norm in OFFICIAL_GEMINI_FREE_TIER_SPECS:
+        return True
+    if allow_dynamic_verified and _DYNAMIC_FREE_FLASH_RE.match(norm):
+        return True
+    return False
+
+
+def get_free_tier_spec(model_name: str) -> dict[str, Any]:
+    norm = normalize_gemini_model_name(model_name)
+    if norm in OFFICIAL_GEMINI_FREE_TIER_SPECS:
+        return OFFICIAL_GEMINI_FREE_TIER_SPECS[norm]
+    is_lite = "lite" in norm
+    return {
+        "rpm": 15 if is_lite else 10,
+        "tpm": 250_000,
+        "rpd": 1000 if is_lite else 250,
+        "tier": "FREE_TIER",
+        "description": f"{norm} (Dynamically Verified Free Tier Flash)",
+    }
+
+
+def classify_gemini_http_error(
+    status_code: int,
+    response_text: str = "",
+    model_name: str = "",
+) -> tuple[str, str, bool]:
+    """
+    Accurately classify Gemini API HTTP error codes without confusing
+    invalid keys, 403 permissions, 404 model IDs, 429 rate limits, or 5xx outages.
+    Returns `(error_category, human_summary, is_retryable)`.
+    """
+    body_low = (response_text or "").lower()
+    snippet = (response_text or "").strip().replace("\n", " ")[:180]
+
+    if status_code == 400:
+        if "api key not valid" in body_low or "api_key_invalid" in body_low:
+            return (
+                "INVALID_API_KEY",
+                f"HTTP 400 Invalid Gemini API key: {snippet}",
+                False,
+            )
+        return (
+            "HTTP_400_INVALID_REQUEST",
+            f"HTTP 400 Bad Request on {model_name}: {snippet}",
+            False,
+        )
+
+    if status_code == 401:
+        return (
+            "HTTP_401_AUTH_ERROR",
+            f"HTTP 401 Unauthorized / Invalid API Key: {snippet}",
+            False,
+        )
+
+    if status_code == 403:
+        if "api key" in body_low or "permission" in body_low or "disabled" in body_low:
+            return (
+                "HTTP_403_FORBIDDEN",
+                f"HTTP 403 Forbidden (API key permissions or region/project restriction): {snippet}",
+                False,
+            )
+        return (
+            "HTTP_403_FORBIDDEN",
+            f"HTTP 403 Forbidden on {model_name}: {snippet}",
+            False,
+        )
+
+    if status_code == 404:
+        return (
+            "HTTP_404_MODEL_UNAVAILABLE",
+            f"HTTP 404 Model '{model_name}' not found or unsupported for generateContent",
+            False,
+        )
+
+    if status_code == 429:
+        is_daily = any(
+            tok in body_low
+            for tok in ("per day", "daily", "rpd", "requestsperday", "quota exceeded for metric")
+        )
+        cat = "HTTP_429_DAILY_QUOTA" if is_daily else "HTTP_429_RATE_LIMIT"
+        return (
+            cat,
+            f"HTTP 429 {'Daily Quota' if is_daily else 'Rate Limit'} on {model_name}: {snippet}",
+            False,
+        )
+
+    if 500 <= status_code <= 599:
+        return (
+            "HTTP_5XX_TRANSIENT",
+            f"HTTP {status_code} Google API temporary outage on {model_name}: {snippet}",
+            True,
+        )
+
+    return (
+        f"HTTP_{status_code}_ERROR",
+        f"HTTP {status_code} on {model_name}: {snippet}",
+        False,
+    )
 
 
 def sanitize_free_tier_whitelist(raw_csv_or_list: str | list[str] | None) -> list[str]:
     """
     Parse a configurable model whitelist from environment/config and keep ONLY
-    verified Free Tier models. Never allows deprecated preview or paid models.
+    currently verified Free Tier models. Strips deprecated 1.5, preview, and paid models.
     """
     if isinstance(raw_csv_or_list, str):
         candidates = [x.strip() for x in raw_csv_or_list.split(",") if x.strip()]
@@ -158,8 +319,10 @@ def sanitize_free_tier_whitelist(raw_csv_or_list: str | list[str] | None) -> lis
         if is_verified_free_tier_model(norm) and norm not in verified:
             verified.append(norm)
 
-    if not verified:
-        verified = list(DEFAULT_FREE_TIER_WHITELIST)
+    # Always ensure current verified Free Tier fallbacks exist if user's env had legacy IDs
+    for default_m in DEFAULT_FREE_TIER_WHITELIST:
+        if default_m not in verified:
+            verified.append(default_m)
     return verified
 
 
@@ -170,7 +333,7 @@ def enforce_free_tier_provider_and_model(
 ) -> tuple[str, str]:
     """
     Ensure provider is ALWAYS 'gemini' and model is ALWAYS a verified Free Tier model.
-    Never switches to paid providers or unverified models.
+    Never switches to paid providers or unverified/deprecated models.
     """
     allowed_list = whitelist or list(DEFAULT_FREE_TIER_WHITELIST)
     prov = (raw_provider or "gemini").strip().lower()
@@ -204,71 +367,88 @@ class ModelWindowEvent:
 
 class GeminiFreeTierQuotaTracker:
     """
-    Tracks RPM (Requests Per Minute), TPM (Tokens Per Minute), RPD (Requests Per Day),
-    404 model unavailability, 429 quota cooldowns, and remote `/v1beta/models` verification.
+    Tracks local observed Gemini Free Tier usage, 404 model unavailability,
+    429 cooldowns, remote `/v1beta/models` discovery results, and structured error history.
+
+    IMPORTANT DESIGN GUARANTEE:
+    - Missing or unavailable remote quota metadata is NEVER treated as quota exhausted.
+    - Remote `/v1beta/models` discovery failure NEVER wipes the verified Free Tier whitelist.
+    - Never fabricates remote remaining quota numbers.
     """
+
+    MAX_ERROR_LOG_ENTRIES = 50
 
     def __init__(self) -> None:
         self._window_events: dict[str, list[ModelWindowEvent]] = {}
         self._unavailable_404_models: set[str] = set()
         self._cooldown_429_until: dict[str, float] = {}
         self._remote_verified_models: set[str] | None = None
+        self._remote_discovered_all_count: int = 0
         self._remote_verified_at: float = 0.0
+        self._remote_discovery_status: str = "NOT_CHECKED"
+        self._remote_discovery_error: str | None = None
         self._ai_temporarily_disabled: bool = False
         self._ai_disabled_reason: str | None = None
+        self._api_key_invalid: bool = False
         self._active_model: str = DEFAULT_FREE_TIER_WHITELIST[0]
         self._state = self._load_daily_state()
 
     def _today_key(self) -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    def _load_daily_state(self) -> dict[str, Any]:
-        today = self._today_key()
-        default_state: dict[str, Any] = {
+    def _new_daily_state(self, today: str, preserve_logs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return {
             "date": today,
             "total_requests": 0,
             "successful_requests": 0,
             "total_tokens": 0,
+            "errors_400_401_403": 0,
             "errors_404": 0,
             "errors_429": 0,
+            "errors_5xx_network": 0,
             "errors_validation": 0,
             "errors_other": 0,
             "reserve_fallbacks": 0,
+            "offline_fallbacks": 0,
             "last_error": None,
+            "last_error_category": None,
             "last_error_at": None,
+            "error_history": (preserve_logs or [])[-self.MAX_ERROR_LOG_ENTRIES :],
             "models": {},
         }
+
+    def _load_daily_state(self) -> dict[str, Any]:
+        today = self._today_key()
         if QUOTA_STATE_PATH.exists():
             try:
                 loaded = json.loads(QUOTA_STATE_PATH.read_text(encoding="utf-8"))
                 if loaded.get("date") == today:
-                    return loaded
-                # Day rolled over -> reset daily RPD counters and 429 cooldowns
+                    base = self._new_daily_state(today)
+                    base.update(loaded)
+                    if not isinstance(base.get("error_history"), list):
+                        base["error_history"] = []
+                    return base
+                prev_logs = loaded.get("error_history", [])
                 self._cooldown_429_until.clear()
+                self._unavailable_404_models.clear()
                 self._ai_temporarily_disabled = False
                 self._ai_disabled_reason = None
+                return self._new_daily_state(
+                    today, preserve_logs=prev_logs if isinstance(prev_logs, list) else []
+                )
             except Exception:
                 pass
-        return default_state
+        return self._new_daily_state(today)
 
     def _ensure_today(self) -> None:
         today = self._today_key()
         if self._state.get("date") != today:
-            self._state = {
-                "date": today,
-                "total_requests": 0,
-                "successful_requests": 0,
-                "total_tokens": 0,
-                "errors_404": 0,
-                "errors_429": 0,
-                "errors_validation": 0,
-                "errors_other": 0,
-                "reserve_fallbacks": 0,
-                "last_error": None,
-                "last_error_at": None,
-                "models": {},
-            }
+            prev_logs = self._state.get("error_history", [])
+            self._state = self._new_daily_state(
+                today, preserve_logs=prev_logs if isinstance(prev_logs, list) else []
+            )
             self._cooldown_429_until.clear()
+            self._unavailable_404_models.clear()
             self._ai_temporarily_disabled = False
             self._ai_disabled_reason = None
             self._save_daily_state()
@@ -282,6 +462,35 @@ class GeminiFreeTierQuotaTracker:
             )
         except Exception as exc:
             logger.debug("Could not persist quota state: %s", exc)
+
+    def _append_error_history(
+        self,
+        category: str,
+        message: str,
+        model_name: str = "",
+        http_status: int | None = None,
+    ) -> None:
+        self._ensure_today()
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        entry = {
+            "timestamp": now_iso,
+            "category": category,
+            "model": model_name or self._active_model,
+            "http_status": http_status,
+            "message": str(message)[:240],
+        }
+        hist = self._state.setdefault("error_history", [])
+        hist.append(entry)
+        if len(hist) > self.MAX_ERROR_LOG_ENTRIES:
+            self._state["error_history"] = hist[-self.MAX_ERROR_LOG_ENTRIES :]
+        self._state["last_error"] = str(message)[:240]
+        self._state["last_error_category"] = category
+        self._state["last_error_at"] = now_iso
+
+    def get_error_history(self, limit: int = 15) -> list[dict[str, Any]]:
+        self._ensure_today()
+        hist = list(self._state.get("error_history", []))
+        return list(reversed(hist[-limit:]))
 
     def _get_model_daily_dict(self, model_name: str) -> dict[str, Any]:
         self._ensure_today()
@@ -298,7 +507,9 @@ class GeminiFreeTierQuotaTracker:
             },
         )
 
-    def _prune_minute_window(self, model_name: str, now: float | None = None) -> list[ModelWindowEvent]:
+    def _prune_minute_window(
+        self, model_name: str, now: float | None = None
+    ) -> list[ModelWindowEvent]:
         ts = now if now is not None else time.time()
         cutoff = ts - 60.0
         events = [
@@ -307,8 +518,10 @@ class GeminiFreeTierQuotaTracker:
         self._window_events[model_name] = events
         return events
 
-    def get_model_window_usage(self, model_name: str, now: float | None = None) -> tuple[int, int]:
-        """Return (rpm_used, tpm_used) in the trailing 60-second sliding window."""
+    def get_model_window_usage(
+        self, model_name: str, now: float | None = None
+    ) -> tuple[int, int]:
+        """Return (local_rpm_observed, local_tpm_observed) in the trailing 60s window."""
         events = self._prune_minute_window(model_name, now)
         rpm_used = len(events)
         tpm_used = sum(e.tokens for e in events)
@@ -321,15 +534,21 @@ class GeminiFreeTierQuotaTracker:
         now: float | None = None,
     ) -> tuple[bool, str]:
         """
-        Check whether `model_name`:
-        1. Is a verified Free Tier model
-        2. Has not returned 404
-        3. Is not in 429 quota cooldown
-        4. Is within Free Tier RPM, TPM, and RPD limits
+        Check whether `model_name` can be invoked under Strict Gemini Free Tier policy:
+        1. Must be a verified Free Tier model (never paid/deprecated/preview).
+        2. Must not have returned 404 in this cycle.
+        3. Must not be in an active 429 cooldown window.
+        4. If remote discovery succeeded AND found verified Free Tier models, prefer
+           models confirmed present on `/v1beta/models`. (If discovery failed or returned
+           empty due to transient error, NEVER block verified local whitelist!)
+        5. Local safety guardrails for RPM/TPM/RPD.
         """
         norm = normalize_gemini_model_name(model_name)
         if not is_verified_free_tier_model(norm):
             return False, "NOT_IN_FREE_TIER_WHITELIST"
+
+        if self._api_key_invalid:
+            return False, "INVALID_API_KEY"
 
         if norm in self._unavailable_404_models:
             return False, "MODEL_404_UNAVAILABLE"
@@ -346,16 +565,16 @@ class GeminiFreeTierQuotaTracker:
         if cooldown_until > ts:
             return False, "COOLDOWN_429_QUOTA"
 
-        specs = OFFICIAL_GEMINI_FREE_TIER_SPECS[norm]
+        specs = get_free_tier_spec(norm)
         m_daily = self._get_model_daily_dict(norm)
         if int(m_daily["requests_today"]) >= int(specs["rpd"]):
-            return False, "RPD_LIMIT_REACHED"
+            return False, "LOCAL_RPD_GUARD_REACHED"
 
         rpm_used, tpm_used = self.get_model_window_usage(norm, ts)
         if rpm_used >= int(specs["rpm"]):
-            return False, "RPM_LIMIT_REACHED"
+            return False, "LOCAL_RPM_GUARD_REACHED"
         if tpm_used + estimated_tokens > int(specs["tpm"]):
-            return False, "TPM_LIMIT_REACHED"
+            return False, "LOCAL_TPM_GUARD_REACHED"
 
         return True, "OK"
 
@@ -366,17 +585,22 @@ class GeminiFreeTierQuotaTracker:
         estimated_tokens: int = 2500,
     ) -> list[str]:
         """
-        Return ordered list of verified Free Tier models currently eligible to serve a request.
-        Preferred model comes first if verified and within quota.
+        Return ordered list of verified Free Tier models eligible for a request.
+        Merges configured whitelist with any dynamically verified Free Tier models
+        discovered via `/v1beta/models`.
         """
         ordered: list[str] = []
         pref = normalize_gemini_model_name(preferred_model)
-        if pref and is_verified_free_tier_model(pref) and pref in whitelist:
+        if pref and is_verified_free_tier_model(pref):
             ordered.append(pref)
         for m in whitelist:
             norm = normalize_gemini_model_name(m)
             if is_verified_free_tier_model(norm) and norm not in ordered:
                 ordered.append(norm)
+        if self._remote_verified_models:
+            for rm in sorted(self._remote_verified_models):
+                if is_verified_free_tier_model(rm) and rm not in ordered:
+                    ordered.append(rm)
 
         eligible: list[str] = []
         for m in ordered:
@@ -389,6 +613,24 @@ class GeminiFreeTierQuotaTracker:
             self._ai_temporarily_disabled = False
             self._ai_disabled_reason = None
         return eligible
+
+    def diagnose_unavailability(self, whitelist: list[str]) -> str:
+        """
+        Return a precise, truthful diagnostic reason explaining WHY no model is eligible
+        (never blindly blaming RPM/TPM/RPD quota when the real cause is 404 or invalid key).
+        """
+        if self._api_key_invalid:
+            return "Gemini API key is invalid or unauthorized (HTTP 400/401/403). Check GEMINI_API_KEY."
+        reasons: list[str] = []
+        for m in whitelist:
+            ok, why = self.can_use_model(m)
+            if not ok:
+                reasons.append(f"{m}: {why}")
+        if self._remote_discovery_error:
+            reasons.append(f"Discovery: {self._remote_discovery_error}")
+        if not reasons:
+            return "No verified Free Tier models configured in whitelist."
+        return "; ".join(reasons[:6])
 
     def record_request_start(self, model_name: str, estimated_tokens: int = 1200) -> None:
         norm = normalize_gemini_model_name(model_name)
@@ -406,6 +648,9 @@ class GeminiFreeTierQuotaTracker:
         norm = normalize_gemini_model_name(model_name)
         self._ensure_today()
         self._active_model = norm
+        self._api_key_invalid = False
+        self._ai_temporarily_disabled = False
+        self._ai_disabled_reason = None
         self._state["successful_requests"] = (
             int(self._state.get("successful_requests", 0)) + 1
         )
@@ -415,7 +660,6 @@ class GeminiFreeTierQuotaTracker:
         m_daily = self._get_model_daily_dict(norm)
         m_daily["successful_today"] = int(m_daily.get("successful_today", 0)) + 1
         m_daily["tokens_today"] = int(m_daily.get("tokens_today", 0)) + actual_tokens
-        # Update the latest sliding window event with actual tokens
         events = self._window_events.get(norm, [])
         if events:
             events[-1].tokens = actual_tokens
@@ -426,45 +670,105 @@ class GeminiFreeTierQuotaTracker:
         self._ensure_today()
         self._unavailable_404_models.add(norm)
         self._state["errors_404"] = int(self._state.get("errors_404", 0)) + 1
-        self._state["last_error"] = f"404 Model Not Found ({norm}): {err_msg}"[:240]
-        self._state["last_error_at"] = datetime.now(timezone.utc).isoformat()
         m_daily = self._get_model_daily_dict(norm)
         m_daily["errors_404"] = int(m_daily.get("errors_404", 0)) + 1
+        self._append_error_history(
+            category="HTTP_404_MODEL_UNAVAILABLE",
+            message=err_msg or f"HTTP 404 Model Not Found ({norm})",
+            model_name=norm,
+            http_status=404,
+        )
         self._save_daily_state()
 
     def record_429_quota_error(
         self,
         model_name: str,
         err_msg: str = "",
-        cooldown_seconds: float = 900.0,
+        cooldown_seconds: float | None = None,
+        is_daily_quota: bool = False,
     ) -> None:
-        """
-        Requirement 10: When a 429 quota error occurs, mark cooldown immediately
-        so excessive retries stop and the bot uses the PostgreSQL vocabulary reserve.
-        """
         norm = normalize_gemini_model_name(model_name)
         self._ensure_today()
-        self._cooldown_429_until[norm] = time.time() + cooldown_seconds
+        # Shorter cooldown for per-minute rate limits (120s), longer for daily quota (3600s)
+        cd = cooldown_seconds if cooldown_seconds is not None else (3600.0 if is_daily_quota else 120.0)
+        self._cooldown_429_until[norm] = time.time() + cd
         self._state["errors_429"] = int(self._state.get("errors_429", 0)) + 1
-        self._state["last_error"] = f"429 Free Tier Quota Reached ({norm}): {err_msg}"[:240]
-        self._state["last_error_at"] = datetime.now(timezone.utc).isoformat()
         m_daily = self._get_model_daily_dict(norm)
         m_daily["errors_429"] = int(m_daily.get("errors_429", 0)) + 1
+        self._append_error_history(
+            category="HTTP_429_DAILY_QUOTA" if is_daily_quota else "HTTP_429_RATE_LIMIT",
+            message=err_msg or f"HTTP 429 Quota Reached ({norm})",
+            model_name=norm,
+            http_status=429,
+        )
         self._save_daily_state()
 
-    def record_other_error(self, model_name: str, err_msg: str, is_validation: bool = False) -> None:
+    def record_auth_or_config_error(
+        self,
+        model_name: str,
+        category: str,
+        err_msg: str,
+        http_status: int | None = None,
+    ) -> None:
+        norm = normalize_gemini_model_name(model_name)
+        self._ensure_today()
+        if category in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
+            self._api_key_invalid = True
+        self._state["errors_400_401_403"] = (
+            int(self._state.get("errors_400_401_403", 0)) + 1
+        )
+        m_daily = self._get_model_daily_dict(norm)
+        m_daily["errors_other"] = int(m_daily.get("errors_other", 0)) + 1
+        self._append_error_history(
+            category=category,
+            message=err_msg,
+            model_name=norm,
+            http_status=http_status,
+        )
+        self._save_daily_state()
+
+    def record_transient_or_network_error(
+        self,
+        model_name: str,
+        category: str,
+        err_msg: str,
+        http_status: int | None = None,
+    ) -> None:
+        norm = normalize_gemini_model_name(model_name)
+        self._ensure_today()
+        self._state["errors_5xx_network"] = (
+            int(self._state.get("errors_5xx_network", 0)) + 1
+        )
+        m_daily = self._get_model_daily_dict(norm)
+        m_daily["errors_other"] = int(m_daily.get("errors_other", 0)) + 1
+        self._append_error_history(
+            category=category,
+            message=err_msg,
+            model_name=norm,
+            http_status=http_status,
+        )
+        self._save_daily_state()
+
+    def record_other_error(
+        self,
+        model_name: str,
+        err_msg: str,
+        is_validation: bool = False,
+        category: str | None = None,
+    ) -> None:
         norm = normalize_gemini_model_name(model_name)
         self._ensure_today()
         if is_validation:
             self._state["errors_validation"] = (
                 int(self._state.get("errors_validation", 0)) + 1
             )
+            cat = category or "VALIDATION_ERROR"
         else:
             self._state["errors_other"] = int(self._state.get("errors_other", 0)) + 1
             m_daily = self._get_model_daily_dict(norm)
             m_daily["errors_other"] = int(m_daily.get("errors_other", 0)) + 1
-        self._state["last_error"] = str(err_msg)[:240]
-        self._state["last_error_at"] = datetime.now(timezone.utc).isoformat()
+            cat = category or "OTHER_ERROR"
+        self._append_error_history(category=cat, message=err_msg, model_name=norm)
         self._save_daily_state()
 
     def record_reserve_fallback(self) -> None:
@@ -474,19 +778,57 @@ class GeminiFreeTierQuotaTracker:
         )
         self._save_daily_state()
 
-    def mark_ai_temporarily_disabled(self, reason: str) -> None:
-        self._ai_temporarily_disabled = True
-        self._ai_disabled_reason = reason
-        self._state["last_error"] = reason[:240]
-        self._state["last_error_at"] = datetime.now(timezone.utc).isoformat()
+    def record_offline_fallback(self) -> None:
+        self._ensure_today()
+        self._state["offline_fallbacks"] = (
+            int(self._state.get("offline_fallbacks", 0)) + 1
+        )
         self._save_daily_state()
 
-    def set_remote_verified_models(self, available_free_models: set[str]) -> None:
+    def mark_ai_temporarily_disabled(self, reason: str, category: str = "AI_DISABLED") -> None:
+        self._ai_temporarily_disabled = True
+        self._ai_disabled_reason = reason
+        self._append_error_history(category=category, message=reason, model_name=self._active_model)
+        self._save_daily_state()
+
+    def reset_transient_blocks_for_retry(self) -> None:
+        """Allow manual admin re-discovery without wiping daily counters."""
+        self._unavailable_404_models.clear()
+        self._remote_verified_at = 0.0
+        self._api_key_invalid = False
+        self._ai_temporarily_disabled = False
+        self._ai_disabled_reason = None
+
+    def set_remote_verified_models(
+        self,
+        available_free_models: set[str],
+        total_remote_models: int = 0,
+    ) -> None:
         self._remote_verified_models = set(available_free_models)
+        self._remote_discovered_all_count = total_remote_models
         self._remote_verified_at = time.time()
+        self._remote_discovery_status = (
+            "VERIFIED" if available_free_models else "NO_FREE_MODELS_IN_REMOTE_LIST"
+        )
+        self._remote_discovery_error = None
+        if available_free_models:
+            self._api_key_invalid = False
+
+    def record_remote_discovery_failure(self, category: str, err_msg: str, http_status: int | None = None) -> None:
+        self._remote_verified_at = time.time()
+        self._remote_discovery_status = category
+        self._remote_discovery_error = err_msg[:200]
+        if category in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
+            self._api_key_invalid = True
+        self._append_error_history(
+            category=category,
+            message=f"ListModels check failed: {err_msg}",
+            model_name="listModels",
+            http_status=http_status,
+        )
+        self._save_daily_state()
 
     def needs_remote_model_verification(self) -> bool:
-        # Verify once every 6 hours so we never waste Free Tier requests
         return (
             self._remote_verified_models is None
             or (time.time() - self._remote_verified_at) > 21600
@@ -494,25 +836,21 @@ class GeminiFreeTierQuotaTracker:
 
     def has_comfortable_quota_for_gradual_reserve(self, whitelist: list[str]) -> bool:
         """
-        Requirement 11: Maintain a reserve of 100-300 items generated gradually
-        within free quotas. Only replenish when no 429 occurred recently and
-        at least 60% of daily RPD remains on an eligible Free Tier model.
+        Replenish reserve gradually within Free Tier limits only when an eligible
+        Free Tier model has no active 429 cooldown and has not exceeded 40% of its
+        local daily safety guardrail.
         """
-        if self._ai_temporarily_disabled:
-            return False
         self._ensure_today()
-        if int(self._state.get("errors_429", 0)) > 0:
-            # Do not run background reserve refill on a day when 429 occurred
+        if self._api_key_invalid:
             return False
-
+        now = time.time()
         for m in whitelist:
-            norm = normalize_gemini_model_name(m)
-            ok, _ = self.can_use_model(norm, estimated_tokens=3500)
+            ok, _ = self.can_use_model(m, estimated_tokens=3000, now=now)
             if not ok:
                 continue
-            specs = OFFICIAL_GEMINI_FREE_TIER_SPECS[norm]
-            used_rpd = int(self._get_model_daily_dict(norm).get("requests_today", 0))
-            if used_rpd < int(specs["rpd"]) * 0.4:
+            specs = get_free_tier_spec(m)
+            m_daily = self._get_model_daily_dict(m)
+            if int(m_daily["requests_today"]) < int(specs["rpd"] * 0.4):
                 return True
         return False
 
@@ -520,128 +858,147 @@ class GeminiFreeTierQuotaTracker:
         self,
         whitelist: list[str],
         reserve_unused_count: int = 0,
-        reserve_target_min: int = 100,
-        reserve_target_max: int = 300,
+        reserve_target_min: int = 300,
+        reserve_target_max: int = 1000,
+        billing_confirmed_disabled: bool = False,
+        category_counts: dict[str, int] | None = None,
+        quarantined_count: int = 0,
     ) -> dict[str, Any]:
         """
-        Requirement 15: Build comprehensive Admin API Monitoring Dashboard payload
-        showing active model, request count, errors, estimated remaining quota, and reserve status.
+        Return truthful live status for the Admin Panel.
+        - NEVER fabricates remote remaining quota numbers: marks remote quota as 'Unknown'.
+        - NEVER claims billing is disabled unless explicitly confirmed.
         """
         self._ensure_today()
         now = time.time()
-        models_report: list[dict[str, Any]] = []
-        total_rpd_limit = 0
-        total_rpd_remaining = 0
+        all_candidates = list(whitelist)
+        if self._remote_verified_models:
+            for rm in sorted(self._remote_verified_models):
+                if rm not in all_candidates and is_verified_free_tier_model(rm):
+                    all_candidates.append(rm)
 
-        for m in whitelist:
+        models_report: list[dict[str, Any]] = []
+        eligible_models: list[str] = []
+
+        for m in all_candidates:
             norm = normalize_gemini_model_name(m)
             if not is_verified_free_tier_model(norm):
                 continue
-            specs = OFFICIAL_GEMINI_FREE_TIER_SPECS[norm]
+            specs = get_free_tier_spec(norm)
             m_daily = self._get_model_daily_dict(norm)
             rpm_used, tpm_used = self.get_model_window_usage(norm, now)
-            rpd_used = int(m_daily.get("requests_today", 0))
-            rpd_limit = int(specs["rpd"])
-            rpd_rem = max(0, rpd_limit - rpd_used)
+            ok, reason = self.can_use_model(norm, now=now)
+            if ok:
+                eligible_models.append(norm)
 
-            total_rpd_limit += rpd_limit
-            if norm not in self._unavailable_404_models:
-                total_rpd_remaining += rpd_rem
-
+            rpd_used = int(m_daily["requests_today"])
+            status = "AVAILABLE"
             if norm in self._unavailable_404_models:
                 status = "UNAVAILABLE_404"
             elif self._cooldown_429_until.get(norm, 0.0) > now:
                 status = "COOLDOWN_429"
-            elif rpd_rem == 0:
-                status = "RPD_EXHAUSTED"
-            else:
-                status = "AVAILABLE"
+            elif not ok:
+                status = reason
 
             models_report.append(
                 {
                     "model": norm,
-                    "tier": "FREE_TIER",
+                    "description": specs["description"],
                     "status": status,
+                    "remote_verified": bool(
+                        self._remote_verified_models and norm in self._remote_verified_models
+                    ),
+                    "local_requests_today": rpd_used,
                     "rpd_used": rpd_used,
-                    "rpd_limit": rpd_limit,
-                    "rpd_remaining": rpd_rem,
+                    "rpd_limit": int(specs["rpd"]),
+                    "rpd_remaining": "Unknown (Google API does not expose live quota)",
                     "rpm_used": rpm_used,
                     "rpm_limit": int(specs["rpm"]),
-                    "rpm_remaining": max(0, int(specs["rpm"]) - rpm_used),
                     "tpm_used": tpm_used,
                     "tpm_limit": int(specs["tpm"]),
-                    "tpm_remaining": max(0, int(specs["tpm"]) - tpm_used),
-                    "errors_404": int(m_daily.get("errors_404", 0)),
-                    "errors_429": int(m_daily.get("errors_429", 0)),
-                    "errors_other": int(m_daily.get("errors_other", 0)),
+                    "errors_404": int(m_daily["errors_404"]),
+                    "errors_429": int(m_daily["errors_429"]),
                 }
             )
 
-        active_spec = OFFICIAL_GEMINI_FREE_TIER_SPECS.get(
-            self._active_model,
-            OFFICIAL_GEMINI_FREE_TIER_SPECS["gemini-2.5-flash"],
+        active_model = eligible_models[0] if eligible_models else self._active_model
+        active_info = next(
+            (x for x in models_report if x["model"] == active_model),
+            models_report[0] if models_report else None,
         )
-        active_daily = self._get_model_daily_dict(self._active_model)
-        act_rpm_used, act_tpm_used = self.get_model_window_usage(self._active_model, now)
-        act_rpd_used = int(active_daily.get("requests_today", 0))
-        act_rpd_limit = int(active_spec["rpd"])
+
+        cat_counts = category_counts or {}
+        missing_categories = [
+            c for c in ("adjective", "verb", "noun", "expression") if cat_counts.get(c, 0) <= 0
+        ]
+        reserve_status = "HEALTHY"
+        if reserve_unused_count < 100 or missing_categories:
+            reserve_status = "CRITICAL"
+        elif reserve_unused_count < reserve_target_min:
+            reserve_status = "LOW"
+
+        billing_label = (
+            "Free Tier Only (Billing disabled confirmed by operator)"
+            if billing_confirmed_disabled
+            else "Free Tier Only in code (Billing status unverified remotely — confirm disabled in Google AI Studio)"
+        )
 
         return {
-            "date": self._state.get("date"),
-            "billing_policy": "STRICT_FREE_TIER_ZERO_COST ($0.00 / Billing Disabled)",
+            "date": self._state["date"],
+            "provider": "Google Gemini API (Free Tier Only)",
+            "billing_policy": billing_label,
+            "billing_confirmed_disabled": billing_confirmed_disabled,
             "paid_apis_blocked": True,
-            "active_model": self._active_model,
-            "ai_temporarily_disabled": self._ai_temporarily_disabled,
-            "ai_disabled_reason": self._ai_disabled_reason,
+            "api_key_invalid": self._api_key_invalid,
+            "active_model": active_model,
+            "eligible_models": eligible_models,
+            "remote_discovery_status": self._remote_discovery_status,
+            "remote_discovery_error": self._remote_discovery_error,
+            "remote_verified_models": sorted(self._remote_verified_models or set()),
+            "ai_temporarily_disabled": self._ai_temporarily_disabled or not bool(eligible_models),
+            "ai_disabled_reason": self._ai_disabled_reason
+            or (None if eligible_models else self.diagnose_unavailability(whitelist)),
             "total_requests_today": int(self._state.get("total_requests", 0)),
             "successful_requests_today": int(self._state.get("successful_requests", 0)),
             "total_tokens_today": int(self._state.get("total_tokens", 0)),
-            "active_model_quota": {
-                "rpd_used": act_rpd_used,
-                "rpd_limit": act_rpd_limit,
-                "rpd_remaining": max(0, act_rpd_limit - act_rpd_used),
-                "rpm_used": act_rpm_used,
-                "rpm_limit": int(active_spec["rpm"]),
-                "rpm_remaining": max(0, int(active_spec["rpm"]) - act_rpm_used),
-                "tpm_used": act_tpm_used,
-                "tpm_limit": int(active_spec["tpm"]),
-                "tpm_remaining": max(0, int(active_spec["tpm"]) - act_tpm_used),
-            },
-            "combined_free_rpd_remaining": total_rpd_remaining,
-            "combined_free_rpd_limit": total_rpd_limit,
+            "remote_quota_remaining": "Unknown (not exposed by Google AI Studio API)",
             "errors": {
+                "errors_400_401_403": int(self._state.get("errors_400_401_403", 0)),
                 "errors_404": int(self._state.get("errors_404", 0)),
                 "errors_429": int(self._state.get("errors_429", 0)),
+                "errors_5xx_network": int(self._state.get("errors_5xx_network", 0)),
                 "errors_validation": int(self._state.get("errors_validation", 0)),
                 "errors_other": int(self._state.get("errors_other", 0)),
                 "last_error": self._state.get("last_error"),
+                "last_error_category": self._state.get("last_error_category"),
                 "last_error_at": self._state.get("last_error_at"),
             },
+            "error_history": self.get_error_history(limit=15),
             "reserve": {
                 "unused_count": reserve_unused_count,
                 "target_min": reserve_target_min,
                 "target_max": reserve_target_max,
+                "critical_threshold": 100,
+                "status": reserve_status,
+                "healthy": reserve_status == "HEALTHY",
+                "category_counts": cat_counts,
+                "missing_categories": missing_categories,
+                "quarantined_count": quarantined_count,
                 "fallbacks_today": int(self._state.get("reserve_fallbacks", 0)),
-                "healthy": reserve_unused_count >= reserve_target_min,
+                "offline_fallbacks_today": int(self._state.get("offline_fallbacks", 0)),
+            },
+            "active_model_quota": {
+                "local_requests_today": active_info["local_requests_today"] if active_info else 0,
+                "rpd_used": active_info["rpd_used"] if active_info else 0,
+                "rpd_limit": active_info["rpd_limit"] if active_info else 0,
+                "rpd_remaining": "Unknown (local guard only)",
+                "rpm_used": active_info["rpm_used"] if active_info else 0,
+                "rpm_limit": active_info["rpm_limit"] if active_info else 0,
+                "tpm_used": active_info["tpm_used"] if active_info else 0,
+                "tpm_limit": active_info["tpm_limit"] if active_info else 0,
             },
             "models": models_report,
         }
-
-    def reset_for_testing(self) -> None:
-        self._window_events.clear()
-        self._unavailable_404_models.clear()
-        self._cooldown_429_until.clear()
-        self._remote_verified_models = None
-        self._remote_verified_at = 0.0
-        self._ai_temporarily_disabled = False
-        self._ai_disabled_reason = None
-        self._active_model = DEFAULT_FREE_TIER_WHITELIST[0]
-        if QUOTA_STATE_PATH.exists():
-            try:
-                QUOTA_STATE_PATH.unlink()
-            except Exception:
-                pass
-        self._state = self._load_daily_state()
 
 
 gemini_quota_tracker = GeminiFreeTierQuotaTracker()

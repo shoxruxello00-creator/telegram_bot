@@ -31,6 +31,7 @@ from handlers.admin_library import (
 from handlers.lesson import lesson_callback_handler, show_daily_lesson
 from handlers.mock_test import (
     admin_mock_callback_handler,
+    give_mock_command,
     handle_admin_mock_input,
     mock_user_callback_handler,
     show_mock_test_catalog,
@@ -50,12 +51,12 @@ from handlers.stats import (
     show_statistics,
 )
 from services.admin_library_service import sync_permanent_vocabulary_archive_pg
+from services.ai_vocabulary_generator import ai_generator
 from services.bonus_pack_service import ensure_bonus_packs_seeded
 from services.broadcast_service import resume_incomplete_broadcasts
 from services.i18n import i18n
 from services.lesson_service import ensure_daily_lesson, notify_admins
 from services.miniapp_api import MiniAppHTTPRequestHandler, set_main_event_loop
-from services.mock_test_service import mock_test_manager
 from services.scheduler_service import setup_scheduled_jobs
 
 logging.basicConfig(
@@ -139,15 +140,15 @@ async def post_init(application: Application) -> None:
     await _apply_sql_migrations()
     async with get_session() as session:
         await ensure_bonus_packs_seeded(session)
+        await ai_generator.import_offline_dataset_to_postgres(session)
         words, _ = await ensure_daily_lesson(
             session=session,
             target_date=settings.today(),
             bot=application.bot,
         )
         await sync_permanent_vocabulary_archive_pg(session)
-        await mock_test_manager.ensure_seed_mock_tests_pg(session)
         logger.info(
-            "Startup check: Today's lesson (%s) has %d unique C1–C2 expressions ready.",
+            "Startup check: Today's lesson (%s) has %d unique Advanced English upgrades ready.",
             settings.today(),
             len(words),
         )
@@ -252,6 +253,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("lesson", show_daily_lesson))
     application.add_handler(CommandHandler("quiz", start_quiz_command_or_menu))
     application.add_handler(CommandHandler("mock", show_mock_test_catalog))
+    application.add_handler(CommandHandler("give_mock", give_mock_command))
     application.add_handler(CommandHandler("referral", show_referral_menu))
     application.add_handler(CommandHandler("stats", show_statistics))
     application.add_handler(CommandHandler("leaderboard", show_leaderboard))

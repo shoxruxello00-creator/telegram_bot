@@ -31,12 +31,17 @@ async def job_generate_daily_lesson(context: ContextTypes.DEFAULT_TYPE) -> None:
         from services.ai_vocabulary_generator import ai_generator
 
         await ai_generator.gradually_replenish_vocabulary_reserve(session=session)
-        if gen_result and gen_result.success and gen_result.status != "ALREADY_EXISTS":
+        if gen_result and gen_result.success and gen_result.status == "SUCCESS":
+            reserve_stats = await crud.get_reserve_detailed_stats(session)
+            cats = reserve_stats["category_counts"]
             msg = (
                 f"✅ <b>Kunlik dars avtomatik yaratildi ({today})</b>\n"
                 f"🔹 Holat: <b>{html.escape(gen_result.status)}</b>\n"
-                f"📚 Yangi C1–C2 iboralar: <b>{len(words)} ta</b>\n"
-                f"♻️ Rad etilgan takrorlar: <b>{gen_result.rejected_duplicates} ta</b>"
+                f"📚 Yangi Advanced iboralar: <b>{len(words)}/10</b> (3 Adj / 3 Verb / 2 Noun / 2 Expr)\n"
+                f"♻️ Rad etilgan takrorlar: <b>{gen_result.rejected_duplicates} ta</b>\n"
+                f"🏦 Yaroqli zaxira: <b>{reserve_stats['eligible_unused']} ta</b> "
+                f"(~{reserve_stats['days_available_3322']} kun | "
+                f"Adj:{cats['adjective']} Verb:{cats['verb']} Noun:{cats['noun']} Expr:{cats['expression']})"
             )
             await notify_admins(context.bot, msg)
 
@@ -220,6 +225,15 @@ def setup_scheduled_jobs(application: Application) -> None:
         minute=settings.REMINDER_MINUTE,
         tzinfo=tz,
     )
+
+    # Deduplicate jobs by name so restarts or double-init NEVER schedule duplicate jobs
+    for job_name in (
+        "daily_vocabulary_generation_00_05",
+        "daily_morning_lesson_08_00",
+        "daily_evening_reminder_20_00",
+    ):
+        for existing_job in job_queue.get_jobs_by_name(job_name):
+            existing_job.schedule_removal()
 
     job_queue.run_daily(
         job_generate_daily_lesson,

@@ -448,29 +448,15 @@ export interface MockTestItem {
   id: number;
   title: string;
   category: string;
-  description: string;
-  price_uzs: number;
-  price_formatted: string;
-  duration_minutes: number;
-  questions_count: number;
-  instructions: string;
-  preview_image_file_id?: string | null;
-  is_published: boolean;
-  is_active: boolean;
-  materials_count?: number;
-  material_types?: string[];
-  is_unlocked?: boolean;
-  access_expires_at?: string | null;
-  access_duration_label?: string | null;
-  support_username?: string;
-  support_url?: string;
-  active_users_count?: number;
-  files?: MockTestMaterialItem[];
+  file_type?: string;
+  file_name?: string | null;
 }
 
 export interface MockTestsCatalogResponse {
   ok: boolean;
+  user_id?: number;
   categories: string[];
+  category_counts?: Record<string, number>;
   tests: MockTestItem[];
   my_tests: MockTestItem[];
   support_username: string;

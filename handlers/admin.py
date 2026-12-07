@@ -819,130 +819,353 @@ async def admin_callback_handler(
             return
 
     # ==========================================================================
-    # EXISTING ADMIN PANEL SECTIONS (AI Generator, Vocab, Lesson, Stats, Users)
+    # GEMINI FREE TIER, RESERVE, QUARANTINE & ERROR HISTORY CONTROLS (SECTION 13)
     # ==========================================================================
     if data in {"admin:ai_status", "admin:ai_replenish_reserve"}:
         from telegram import InlineKeyboardButton, InlineKeyboardMarkup
         from services.gemini_free_tier_policy import gemini_quota_tracker
 
+        replenish_note = ""
         async with get_session() as session:
             if data == "admin:ai_replenish_reserve":
-                await query.answer("⏳ Free Tier kvotasi doirasida zaxira tekshirilmoqda...")
-                await ai_generator.gradually_replenish_vocabulary_reserve(session)
+                await query.answer("⏳ Free Tier doirasida zaxira boyitilmoqda...")
+                rep = await ai_generator.gradually_replenish_vocabulary_reserve(session)
+                replenish_note = (
+                    f"\n🔄 <b>Zaxira to‘ldirish natijasi:</b> +{rep['replenished']} ta "
+                    f"(<code>{html.escape(str(rep['status'])[:120])}</code>)\n"
+                )
             else:
                 await query.answer()
 
-            unused_reserve = await ai_generator.ensure_postgres_reserve_seeded(session)
+            reserve_stats = await crud.get_reserve_detailed_stats(session)
             summary = await crud.get_generation_summary(session)
             logs = await crud.get_recent_generation_logs(session, limit=5)
 
         snap = gemini_quota_tracker.get_dashboard_snapshot(
             whitelist=ai_generator.whitelist,
-            reserve_unused_count=unused_reserve,
-            reserve_target_min=settings.RESERVE_MIN_WORDS,
-            reserve_target_max=settings.RESERVE_MAX_WORDS,
+            reserve_unused_count=reserve_stats["eligible_unused"],
+            reserve_target_min=reserve_stats["low_threshold"],
+            reserve_target_max=reserve_stats["target_words"],
+            billing_confirmed_disabled=getattr(
+                settings, "GEMINI_BILLING_CONFIRMED_DISABLED", False
+            ),
+            category_counts=reserve_stats["category_counts"],
+            quarantined_count=reserve_stats["quarantined_count"],
         )
-        aq = snap["active_model_quota"]
         errs = snap["errors"]
         res_info = snap["reserve"]
+        cats = reserve_stats["category_counts"]
 
-        model_rows: list[str] = []
-        for m_info in snap["models"]:
-            st_icon = (
-                "🟢"
-                if m_info["status"] == "AVAILABLE"
-                else ("⏳" if m_info["status"] == "COOLDOWN_429" else "🔴")
-            )
-            model_rows.append(
-                f"   {st_icon} <code>{html.escape(m_info['model'])}</code> — "
-                f"RPD: <b>{m_info['rpd_used']}/{m_info['rpd_limit']}</b> "
-                f"(qoldi: <b>{m_info['rpd_remaining']}</b>)"
-            )
-        models_block = "\n".join(model_rows)
-
-        log_lines: list[str] = []
-        for log in logs:
-            ts = log.created_at.strftime("%Y-%m-%d %H:%M") if log.created_at else "-"
-            status_icon = (
-                "✅"
-                if log.generation_status in {"SUCCESS", "FALLBACK_RESERVE"}
-                else ("ℹ️" if log.generation_status == "ALREADY_EXISTS" else "❌")
-            )
-            err_part = (
-                f"\n   ⚠️ <i>{html.escape(log.error_message[:100])}</i>"
-                if log.error_message
-                else ""
-            )
-            log_lines.append(
-                f"{status_icon} <b>{log.lesson_date}</b> [{html.escape(log.generation_status)}] — "
-                f"📚 {log.generated_count} | ♻️ {log.rejected_duplicates} | 🔄 {log.retry_count} ({ts}){err_part}"
-            )
-
-        logs_block = (
-            "\n".join(log_lines)
-            if log_lines
-            else "<i>Hozircha generatsiya tarixi yo‘q.</i>"
-        )
         ai_state_str = (
-            "🟡 Vaqtincha to‘xtatilgan (PostgreSQL Reserve Mode)"
+            f"🟡 Vaqtincha zaxira/offline rejimda ({html.escape(str(snap['ai_disabled_reason'] or 'No active model')[:120])})"
             if snap["ai_temporarily_disabled"]
             else "🟢 Faol (Google AI Studio Free Tier)"
         )
         last_err_line = (
-            f"\n   • So‘nggi xato: <code>{html.escape(str(errs['last_error']))}</code>"
+            f"\n• So‘nggi xato [{html.escape(str(errs.get('last_error_category') or 'ERROR'))}]: "
+            f"<code>{html.escape(str(errs['last_error']))}</code>"
             if errs.get("last_error")
             else ""
         )
 
         text = (
-            f"🤖 <b>GEMINI FREE TIER — API MONITORING DASHBOARD</b>\n"
+            f"🤖 <b>GEMINI FREE TIER — API HOLATI</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"💳 Siyosat: <b>{html.escape(snap['billing_policy'])}</b>\n"
-            f"🛡 Pullik API'lar bloklangan: <b>Ha ✅ ($0.00 kafolat)</b>\n"
+            f"🛡 Pullik API/modellar bloklangan: <b>Ha ✅</b>\n"
             f"📡 AI Holati: <b>{ai_state_str}</b>\n"
             f"🧠 Faol Free Tier Model: <code>{html.escape(snap['active_model'])}</code>\n"
-            f"🔑 API Key: <b>{'Sozlangan ✅' if ai_generator._has_valid_api_key() else 'Zaxira (Reserve) rejim ⚠️'}</b>\n\n"
-            f"📊 <b>Bugungi So‘rovlar va Qolgan Free Tier Kvota ({snap['date']}):</b>\n"
-            f"• Bugungi jami so‘rovlar: <b>{snap['total_requests_today']} ta</b> (✅ Muvaffaqiyatli: <b>{snap['successful_requests_today']}</b>)\n"
-            f"• Sarflangan tokenlar (bugun): <b>{snap['total_tokens_today']:,}</b>\n"
-            f"• Faol model RPD (kunlik): <b>{aq['rpd_used']}/{aq['rpd_limit']}</b> (Qolgan kvota: <b>{aq['rpd_remaining']} so‘rov</b>)\n"
-            f"• Faol model RPM (daqiqalik): <b>{aq['rpm_used']}/{aq['rpm_limit']}</b> (Qolgan: <b>{aq['rpm_remaining']} RPM</b>)\n"
-            f"• Faol model TPM (token/daq): <b>{aq['tpm_used']:,}/{aq['tpm_limit']:,}</b>\n"
-            f"• Umumiy Free Tier qolgan RPD: <b>{snap['combined_free_rpd_remaining']:,} / {snap['combined_free_rpd_limit']:,}</b>\n\n"
-            f"⚠️ <b>API Xatolar Monitoringi (Bugun):</b>\n"
-            f"• 404 (Model topilmadi): <b>{errs['errors_404']}</b> | 429 (Kvota limiti): <b>{errs['errors_429']}</b>\n"
-            f"• Validatsiya rad etgan: <b>{errs['errors_validation']}</b> | Boshqa: <b>{errs['errors_other']}</b>"
+            f"🔎 Remote Discovery (<code>/v1beta/models</code>): <b>{html.escape(snap['remote_discovery_status'])}</b>\n"
+            f"🔑 API Key: <b>{'Sozlangan ✅' if ai_generator._has_valid_api_key() else 'Kiritilmagan (Offline/Reserve rejim) ⚠️'}</b>\n"
+            f"{replenish_note}\n"
+            f"📊 <b>Bugungi Lokal So‘rovlar ({snap['date']}):</b>\n"
+            f"• Bugungi so‘rovlar: <b>{snap['total_requests_today']}</b> (✅ Muvaffaqiyatli: <b>{snap['successful_requests_today']}</b>)\n"
+            f"• Sarflangan tokenlar: <b>{snap['total_tokens_today']:,}</b>\n"
+            f"• Remote qolgan kvota: <b>Unknown</b> <i>(Google AI Studio API live kvotani qaytarmaydi)</i>\n\n"
+            f"⚠️ <b>API Xatolar (Bugun):</b>\n"
+            f"• 400/401/403 (Key/Ruxsat): <b>{errs['errors_400_401_403']}</b> | 404 (Model): <b>{errs['errors_404']}</b>\n"
+            f"• 429 (Limit): <b>{errs['errors_429']}</b> | 5xx/Tarmoq: <b>{errs['errors_5xx_network']}</b> | Validatsiya: <b>{errs['errors_validation']}</b>"
             f"{last_err_line}\n\n"
-            f"🏦 <b>PostgreSQL Lug‘at Zaxirasi (100–300 maqsad):</b>\n"
-            f"• Ishlatilmagan noyob zaxira: <b>{res_info['unused_count']} ta</b> "
-            f"({'✅ Normada' if res_info['healthy'] else '⏳ To‘ldirilmoqda'}: {res_info['target_min']}–{res_info['target_max']})\n"
-            f"• Bugungi zaxiraga murojaatlar: <b>{res_info['fallbacks_today']} marta</b>\n\n"
-            f"📋 <b>Tasdiqlangan Free Tier Modellar Whitelist:</b>\n"
-            f"{models_block}\n\n"
-            f"📜 <b>Bazadagi umumiy tarix ({summary['total_runs']} run | {summary['total_generated']} so‘z):</b>\n"
-            f"{logs_block}"
+            f"🏦 <b>Haqiqiy Yaroqli Zaxira ({res_info['status']}):</b>\n"
+            f"• Yaroqli ishlatilmagan: <b>{reserve_stats['eligible_unused']} / {reserve_stats['target_words']}</b> "
+            f"(~<b>{reserve_stats['days_available_3322']} kunlik</b> 3/3/2/2 dars)\n"
+            f"• Adj: <b>{cats['adjective']}</b> | Verb: <b>{cats['verb']}</b> | Noun: <b>{cats['noun']}</b> | Expr: <b>{cats['expression']}</b>\n"
+            f"• Karantinda: <b>{reserve_stats['quarantined_count']}</b> | Jami tarix: <b>{summary['total_runs']}</b> run"
         ).replace(",", " ")
 
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton(
-                        "🔄 Monitoringni yangilash", callback_data="admin:ai_status"
-                    )
+                    InlineKeyboardButton("🔄 Yangilash", callback_data="admin:ai_status"),
+                    InlineKeyboardButton("🆓 Bepul modellar", callback_data="admin:free_models"),
                 ],
                 [
+                    InlineKeyboardButton("➕ Zaxirani to‘ldirish", callback_data="admin:ai_replenish_reserve"),
+                    InlineKeyboardButton("⚠️ Xatoliklar tarixi", callback_data="admin:error_history"),
+                ],
+                [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin:home")],
+            ]
+        )
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data in {"admin:free_models", "admin:free_models_refresh"}:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+        from services.gemini_free_tier_policy import gemini_quota_tracker
+
+        if data == "admin:free_models_refresh":
+            await query.answer("🔎 Google AI Studio /v1beta/models tekshirilmoqda...")
+            gemini_quota_tracker.reset_transient_blocks_for_retry()
+            await ai_generator.verify_remote_free_models_if_needed(force=True)
+        else:
+            await query.answer()
+
+        snap = gemini_quota_tracker.get_dashboard_snapshot(
+            whitelist=ai_generator.whitelist,
+            billing_confirmed_disabled=getattr(
+                settings, "GEMINI_BILLING_CONFIRMED_DISABLED", False
+            ),
+        )
+        model_rows: list[str] = []
+        for m in snap["models"]:
+            icon = (
+                "🟢"
+                if m["status"] == "AVAILABLE"
+                else ("⏳" if m["status"] == "COOLDOWN_429" else "🔴")
+            )
+            rem_tag = " [API tasdiqlagan ✅]" if m["remote_verified"] else ""
+            model_rows.append(
+                f"{icon} <code>{html.escape(m['model'])}</code>{rem_tag}\n"
+                f"   Holat: <b>{html.escape(m['status'])}</b> | Bugun: <b>{m['local_requests_today']}</b> so‘rov | "
+                f"404: {m['errors_404']} | 429: {m['errors_429']}"
+            )
+        disc_err = (
+            f"\n⚠️ Discovery xatosi: <code>{html.escape(str(snap['remote_discovery_error']))}</code>"
+            if snap.get("remote_discovery_error")
+            else ""
+        )
+        text = (
+            f"🆓 <b>TASDIQLANGAN BEPUL GEMINI MODELLAR</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔎 Discovery holati: <b>{html.escape(snap['remote_discovery_status'])}</b>{disc_err}\n"
+            f"🛡 Pullik modellar (Pro/Ultra/OpenAI/Anthropic): <b>BLOKLANGAN ✅</b>\n\n"
+            + ("\n\n".join(model_rows) if model_rows else "<i>Tasdiqlangan model topilmadi.</i>")
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
                     InlineKeyboardButton(
-                        "🏦 Zaxirani +10 ta boyitish (Free Tier)",
-                        callback_data="admin:ai_replenish_reserve",
+                        "🔄 /v1beta/models ni qayta tekshirish",
+                        callback_data="admin:free_models_refresh",
                     )
                 ],
                 [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin:home")],
             ]
         )
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "admin:reserve_overview":
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        await query.answer()
+        async with get_session() as session:
+            rs = await crud.get_reserve_detailed_stats(session)
+            draft = await crud.get_daily_lesson_draft(session, today)
+
+        offline_count = len(ai_generator.load_offline_dataset_items())
+        status_badge = (
+            "🔴 KRITIK (<100 yoki bo‘sh kategoriya)"
+            if rs["eligible_unused"] < rs["critical_threshold"] or rs["missing_categories"]
+            else ("🟡 PAST (<300)" if rs["eligible_unused"] < rs["low_threshold"] else "🟢 BARQAROR")
+        )
+        draft_line = (
+            f"\n📝 Bugungi qoralama ({today}): <b>{len(draft.items_json or [])}/10</b> ({html.escape(draft.status)})"
+            if draft
+            else ""
+        )
+        text = (
+            f"📚 <b>SO‘ZLAR ZAXIRASI (POSTGRESQL RESERVE)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📌 Holat: <b>{status_badge}</b>\n"
+            f"🎯 Maqsad: <b>{rs['target_words']} ta</b> (Past: &lt;{rs['low_threshold']} | Kritik: &lt;{rs['critical_threshold']})\n\n"
+            f"✅ Yaroqli ishlatilmagan (3/3/2/2): <b>{rs['eligible_unused']} ta</b>\n"
+            f"📅 Kafolatlangan kunlik zaxira: <b>~{rs['days_available_3322']} kun</b> (0% phrasal verb)\n"
+            f"✔️ Avval ishlatilgan: <b>{rs['used_count']} ta</b>\n"
+            f"🚫 Karantinda (phrasal verb / yaroqsiz): <b>{rs['quarantined_count']} ta</b>\n"
+            f"💾 Lokal offline lug‘at (<code>advanced_vocabulary.json</code>): <b>{offline_count} ta</b>"
+            f"{draft_line}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📊 Zaxira kategoriyalari", callback_data="admin:reserve_categories"),
+                    InlineKeyboardButton("🚫 Karantindagi so‘zlar", callback_data="admin:quarantined"),
+                ],
+                [
+                    InlineKeyboardButton("📥 Offline lug‘at import qilish", callback_data="admin:import_offline"),
+                    InlineKeyboardButton("➕ Zaxirani to‘ldirish", callback_data="admin:ai_replenish_reserve"),
+                ],
+                [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin:home")],
+            ]
+        )
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "admin:reserve_categories":
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        await query.answer()
+        async with get_session() as session:
+            rs = await crud.get_reserve_detailed_stats(session)
+
+        cats = rs["category_counts"]
+        shortage_warn = (
+            f"\n🚨 <b>Bo‘sh kategoriyalar:</b> {', '.join(rs['missing_categories'])} — darhol to‘ldiring!"
+            if rs["missing_categories"]
+            else "\n✅ Barcha 4 ta kategoriya 3/3/2/2 kunlik dars uchun tayyor!"
+        )
+        text = (
+            f"📊 <b>ZAXIRA KATEGORIYALARI TAQSIMOTI (3/3/2/2)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Har kungi dars: <b>3 Adjective + 3 Verb + 2 Noun + 2 Expression</b>\n"
+            f"Standalone Phrasal Verbs: <b>0% (Taqiqlangan)</b>\n\n"
+            f"🔹 <b>Adjectives (Sifatlar):</b> <b>{cats['adjective']}</b> / 300 "
+            f"(~{cats['adjective'] // 3} kun)\n"
+            f"🔹 <b>Verbs (Fe'llar):</b> <b>{cats['verb']}</b> / 300 "
+            f"(~{cats['verb'] // 3} kun)\n"
+            f"🔹 <b>Nouns (Otlar):</b> <b>{cats['noun']}</b> / 200 "
+            f"(~{cats['noun'] // 2} kun)\n"
+            f"🔹 <b>Expressions (Iboralar):</b> <b>{cats['expression']}</b> / 200 "
+            f"(~{cats['expression'] // 2} kun)\n"
+            f"🚫 <b>Karantinda (Phrasal verb va b.):</b> <b>{rs['quarantined_count']}</b>\n"
+            f"{shortage_warn}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📥 Offline lug‘at import qilish", callback_data="admin:import_offline"),
+                    InlineKeyboardButton("➕ Zaxirani to‘ldirish", callback_data="admin:ai_replenish_reserve"),
+                ],
+                [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin:home")],
+            ]
+        )
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "admin:import_offline":
+        await query.answer("📥 Offline lug‘at tekshirilmoqda va PostgreSQL'ga import qilinmoqda...")
+        async with get_session() as session:
+            rep = await ai_generator.import_offline_dataset_to_postgres(session)
+            rs = await crud.get_reserve_detailed_stats(session)
+
+        cats = rs["category_counts"]
+        text = (
+            f"📥 <b>OFFLINE LUG‘AT IMPORT NATIJASI</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📁 Manba: <code>data/advanced_vocabulary.json</code>\n"
+            f"📚 Fayldagi tasdiqlangan so‘zlar: <b>{rep['offline_total']} ta</b>\n"
+            f"📊 Oldingi yaroqli zaxira: <b>{rep['eligible_before']} ta</b>\n"
+            f"✅ Yangi yaroqli zaxira: <b>{rep['eligible_after']} ta</b> (+{rep['newly_eligible']})\n"
+            f"🚫 Karantinga olingan phrasal verblar: <b>{rep['quarantined_phrasal']} ta</b>\n"
+            f"🔄 Qayta tasniflangan eski so‘zlar: <b>{rep['reclassified']} ta</b>\n\n"
+            f"📦 <b>Joriy taqsimot:</b> Adj: <b>{cats['adjective']}</b> | Verb: <b>{cats['verb']}</b> | "
+            f"Noun: <b>{cats['noun']}</b> | Expr: <b>{cats['expression']}</b>\n"
+            f"📅 Kafolatlangan zaxira: <b>~{rs['days_available_3322']} kun</b>"
+        )
         await query.edit_message_text(
             text=text,
             parse_mode="HTML",
-            reply_markup=kb,
+            reply_markup=get_admin_back_keyboard("admin:home"),
+        )
+        return
+
+    if data in {"admin:quarantined", "admin:run_quarantine"}:
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
+        async with get_session() as session:
+            extra_note = ""
+            if data == "admin:run_quarantine":
+                await query.answer("🧹 Zaxira karantin tekshiruvidan o‘tkazilmoqda...")
+                q_res = await ai_generator.quarantine_unsuitable_reserve_items(session)
+                extra_note = (
+                    f"\n✅ <b>Tekshiruv natijasi:</b> Phrasal verb karantin: <b>{q_res['quarantined_phrasal']}</b> | "
+                    f"Boshqa: <b>{q_res['quarantined_other']}</b> | Qayta tasniflandi: <b>{q_res['reclassified']}</b>\n"
+                )
+            else:
+                await query.answer()
+
+            q_items = await crud.get_quarantined_reserve_items(session, limit=15)
+            rs = await crud.get_reserve_detailed_stats(session)
+
+        if not q_items:
+            body = "<i>Hozircha karantinga olingan so‘zlar yo‘q.</i>"
+        else:
+            q_lines = [
+                f"• <b>{html.escape(it.advanced_word)}</b> (<code>{html.escape(it.category)}</code>) — "
+                f"<i>{html.escape(str(it.quarantine_reason or 'Excluded')[:80])}</i>"
+                for it in q_items
+            ]
+            body = "\n".join(q_lines)
+
+        text = (
+            f"🚫 <b>KARANTINDAGI SO‘ZLAR ({rs['quarantined_count']} ta)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"<i>Bu so‘zlar tarixiy darslardan o‘chirilmaydi, lekin yangi 3/3/2/2 kunlik darslarda hech qachon tanlanmaydi.</i>\n"
+            f"{extra_note}\n"
+            f"{body}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        "🧹 Zaxirani karantin tekshirish",
+                        callback_data="admin:run_quarantine",
+                    )
+                ],
+                [InlineKeyboardButton("🔙 Admin Panel", callback_data="admin:home")],
+            ]
+        )
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if data == "admin:error_history":
+        from services.gemini_free_tier_policy import gemini_quota_tracker
+
+        await query.answer()
+        api_errs = gemini_quota_tracker.get_error_history(limit=10)
+        async with get_session() as session:
+            gen_logs = await crud.get_recent_generation_logs(session, limit=8)
+
+        if not api_errs:
+            api_block = "<i>Gemini API xatoliklari qayd etilmagan ✅</i>"
+        else:
+            api_block = "\n".join(
+                f"• [{html.escape(str(e.get('category')))}] <code>{html.escape(str(e.get('model')))}</code> "
+                f"({html.escape(str(e.get('timestamp')))})\n  <i>{html.escape(str(e.get('message'))[:110])}</i>"
+                for e in api_errs
+            )
+
+        if not gen_logs:
+            gen_block = "<i>Generatsiya tarixi bo‘sh.</i>"
+        else:
+            gen_block = "\n".join(
+                f"{'✅' if g.generation_status in {'SUCCESS','FALLBACK_RESERVE','FALLBACK_OFFLINE'} else '❌'} "
+                f"<b>{g.lesson_date}</b> [{html.escape(g.generation_status)}] — {g.generated_count}/10"
+                + (f"\n  <code>{html.escape(g.error_message[:100])}</code>" if g.error_message else "")
+                for g in gen_logs
+            )
+
+        text = (
+            f"⚠️ <b>XATOLIKLAR VA GENERATSIYA TARIXI</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🤖 <b>So‘nggi Gemini API xatoliklari:</b>\n{api_block}\n\n"
+            f"📜 <b>So‘nggi kunlik dars generatsiyalari:</b>\n{gen_block}"
+        )
+        await query.edit_message_text(
+            text=text,
+            parse_mode="HTML",
+            reply_markup=get_admin_back_keyboard("admin:home"),
         )
         return
 

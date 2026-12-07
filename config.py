@@ -131,7 +131,7 @@ class Config:
             ).sanitize_free_tier_whitelist(
                 _clean_env(
                     "GEMINI_FREE_TIER_MODELS",
-                    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash,gemini-2.0-flash-lite,gemini-1.5-flash",
+                    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-flash-latest,gemini-flash-lite-latest,gemini-2.0-flash,gemini-2.0-flash-lite",
                 )
             )
         )
@@ -148,11 +148,24 @@ class Config:
     AI_BASE_URL: str = field(default_factory=lambda: "")
     GEMINI_FREE_TIER_ONLY: bool = True
     GEMINI_BILLING_DISABLED: bool = True
+    GEMINI_BILLING_CONFIRMED_DISABLED: bool = field(
+        default_factory=lambda: _clean_env("GEMINI_BILLING_CONFIRMED_DISABLED", "").lower()
+        in {"1", "true", "yes", "confirmed"}
+    )
+    RESERVE_TARGET_WORDS: int = field(
+        default_factory=lambda: max(300, int(_clean_env("RESERVE_TARGET_WORDS", "1000") or "1000"))
+    )
+    RESERVE_LOW_THRESHOLD: int = field(
+        default_factory=lambda: max(100, int(_clean_env("RESERVE_LOW_THRESHOLD", "300") or "300"))
+    )
+    RESERVE_CRITICAL_THRESHOLD: int = field(
+        default_factory=lambda: max(20, int(_clean_env("RESERVE_CRITICAL_THRESHOLD", "100") or "100"))
+    )
     RESERVE_MIN_WORDS: int = field(
-        default_factory=lambda: max(100, int(_clean_env("RESERVE_MIN_WORDS", "100") or "100"))
+        default_factory=lambda: max(100, int(_clean_env("RESERVE_MIN_WORDS", "300") or "300"))
     )
     RESERVE_MAX_WORDS: int = field(
-        default_factory=lambda: min(300, max(100, int(_clean_env("RESERVE_MAX_WORDS", "300") or "300")))
+        default_factory=lambda: max(300, int(_clean_env("RESERVE_MAX_WORDS", "1000") or "1000"))
     )
 
     TIMEZONE: str = field(
