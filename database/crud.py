@@ -823,13 +823,21 @@ async def get_user_learned_words_paginated(
 # ==============================================================================
 
 
-async def get_top_users(session: AsyncSession, limit: int = 10) -> list[User]:
+async def get_top_users(
+    session: AsyncSession, limit: int = 10, offset: int = 0
+) -> list[User]:
     stmt = (
         select(User)
         .order_by(desc(User.xp), desc(User.streak), User.id)
+        .offset(offset)
         .limit(limit)
     )
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def count_all_users(session: AsyncSession) -> int:
+    stmt = select(func.count()).select_from(User)
+    return int((await session.execute(stmt)).scalar() or 0)
 
 
 async def get_user_rank(session: AsyncSession, user_id: int) -> int:

@@ -1275,16 +1275,28 @@ async def admin_callback_handler(
         )
         return
 
-    if data == "admin:users":
+    if data == "admin:users" or data.startswith("admin:users:"):
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
         await query.answer()
+        page_size = 15
+        try:
+            page = int(data.split(":")[2]) if data.count(":") >= 2 else 0
+        except ValueError:
+            page = 0
         async with get_session() as session:
-            top_users = await crud.get_top_users(session, limit=15)
+            total_count = await crud.count_all_users(session)
+            total_pages = max(1, (total_count + page_size - 1) // page_size)
+            page = max(0, min(page, total_pages - 1))
+            top_users = await crud.get_top_users(
+                session, limit=page_size, offset=page * page_size
+            )
 
         if not top_users:
             body = "<i>Hozircha foydalanuvchilar yo‘q.</i>"
         else:
             u_lines: list[str] = []
-            for idx, u in enumerate(top_users, start=1):
+            for idx, u in enumerate(top_users, start=page * page_size + 1):
                 status_icon = "🟢" if u.is_active else "🔴"
                 uname = f" (@{html.escape(u.username)})" if u.username else ""
                 u_lines.append(
@@ -1294,14 +1306,26 @@ async def admin_callback_handler(
             body = "\n\n".join(u_lines)
 
         text = (
-            f"👥 <b>Foydalanuvchilar (TOP-15)</b>\n"
+            f"👥 <b>Foydalanuvchilar</b> — jami <b>{total_count}</b> ta "
+            f"(sahifa {page + 1}/{total_pages})\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"{body}"
         )
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(
+                InlineKeyboardButton("⬅️ Oldingi", callback_data=f"admin:users:{page - 1}")
+            )
+        if page < total_pages - 1:
+            nav_row.append(
+                InlineKeyboardButton("Keyingi ➡️", callback_data=f"admin:users:{page + 1}")
+            )
+        kb_rows = [nav_row] if nav_row else []
+        kb_rows.append([InlineKeyboardButton("🔙 Orqaga", callback_data="admin:home")])
         await query.edit_message_text(
             text=text,
             parse_mode="HTML",
-            reply_markup=get_admin_back_keyboard(),
+            reply_markup=InlineKeyboardMarkup(kb_rows),
         )
         return
 
