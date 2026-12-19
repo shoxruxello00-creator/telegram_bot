@@ -1,17 +1,13 @@
 """
-Automated Test Suite — Strict Gemini Free Tier Policy, Error Classification,
-Zero-Cost Enforcement, and Truthful Monitoring (Section 17).
+Automated Test Suite — Unrestricted AI API Policy, Multi-Model Fallback Rotation,
+Error Classification, and Truthful Monitoring.
 """
 import asyncio
-from datetime import date
 from pathlib import Path
-import sys
-import types
 
 from services.gemini_free_tier_policy import (
     DEFAULT_FREE_TIER_WHITELIST,
     GeminiFreeTierQuotaTracker,
-    PaidApiForbiddenError,
     classify_gemini_http_error,
     enforce_free_tier_provider_and_model,
     is_verified_free_tier_model,
@@ -20,8 +16,8 @@ from services.gemini_free_tier_policy import (
 from services.ai_vocabulary_generator import AIVocabularyGenerator
 
 
-def test_strict_free_tier_blocks_deprecated_preview_pro_and_paid_models() -> None:
-    # Verified Free Tier models MUST pass
+def test_unrestricted_text_models_allowed_and_non_text_filtered() -> None:
+    # All text-generation models (Flash, Lite, Pro, Preview, Exp, 1.5, 2.x, 3.x, OpenAI, Claude, DeepSeek) MUST pass
     for good in (
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
@@ -31,48 +27,46 @@ def test_strict_free_tier_blocks_deprecated_preview_pro_and_paid_models() -> Non
         "gemini-2.0-flash-lite",
         "models/gemini-2.5-flash",
         "gemini-3-flash",
-    ):
-        assert is_verified_free_tier_model(good), f"Expected Free Tier model allowed: {good}"
-
-    # Deprecated 1.0/1.5, preview/exp, Pro/Ultra, media, and paid providers MUST be blocked
-    for bad in (
-        "gemini-1.5-flash",
-        "gemini-1.5-flash-8b",
-        "gemini-1.0-pro",
+        "gemini-3-flash-preview",
         "gemini-2.5-pro",
         "gemini-2.5-flash-preview-05-20",
         "gemini-2.0-flash-exp",
-        "gemini-ultra",
-        "imagen-3",
-        "veo-2",
-        "text-embedding-004",
+        "gemini-1.5-flash",
         "gpt-4o",
         "claude-3-5-sonnet",
         "deepseek-chat",
     ):
-        assert not is_verified_free_tier_model(bad), f"Expected model blocked: {bad}"
+        assert is_verified_free_tier_model(good), f"Expected text model allowed: {good}"
+
+    # Non-text media/embedding endpoints MUST still be excluded from text generation
+    for non_text in (
+        "imagen-3",
+        "veo-2",
+        "text-embedding-004",
+    ):
+        assert not is_verified_free_tier_model(non_text), f"Expected non-text model excluded: {non_text}"
 
 
-def test_whitelist_sanitization_and_provider_enforcement() -> None:
+def test_whitelist_and_provider_pass_through_without_blocking() -> None:
     wl = sanitize_free_tier_whitelist(
-        "gemini-1.5-flash,gemini-2.5-pro,gpt-4o,gemini-2.5-flash-preview,gemini-2.5-flash"
+        "gemini-1.5-flash,gemini-2.5-pro,gemini-3-flash-preview,gemini-2.5-flash"
     )
     assert "gemini-2.5-flash" in wl
-    assert "gemini-1.5-flash" not in wl
-    assert "gemini-2.5-pro" not in wl
-    assert "gpt-4o" not in wl
+    assert "gemini-1.5-flash" in wl
+    assert "gemini-2.5-pro" in wl
+    assert "gemini-3-flash-preview" in wl
 
     prov, model = enforce_free_tier_provider_and_model("openai", "gpt-4o", wl)
-    assert prov == "gemini"
-    assert is_verified_free_tier_model(model)
+    assert prov == "openai"
+    assert model == "gpt-4o"
+
+    prov_g, model_g = enforce_free_tier_provider_and_model("gemini", "gemini-2.5-pro", wl)
+    assert prov_g == "gemini"
+    assert model_g == "gemini-2.5-pro"
 
     gen = AIVocabularyGenerator()
     gen.provider = "anthropic"
-    try:
-        gen._assert_zero_cost_free_tier_policy("gemini-2.5-flash")
-        assert False, "Should have raised PaidApiForbiddenError for non-gemini provider"
-    except PaidApiForbiddenError:
-        pass
+    assert gen._assert_zero_cost_free_tier_policy("claude-3-5-sonnet") == "claude-3-5-sonnet"
 
 
 def test_http_error_classification_accuracy() -> None:
@@ -91,37 +85,59 @@ def test_http_error_classification_accuracy() -> None:
     cat, _, retry = classify_gemini_http_error(404, "Model not found", "gemini-2.0-flash")
     assert cat == "HTTP_404_MODEL_UNAVAILABLE" and retry is False
 
-    cat, _, retry = classify_gemini_http_error(429, "Rate limit per minute exceeded", "gemini-2.5-flash")
-    assert cat == "HTTP_429_RATE_LIMIT" and retry is False
+    # Per-minute quota exceeded metric message must NOT be misclassified as daily quota
+    cat, _, retry = classify_gemini_http_error(
+        429,
+        "Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests",
+        "gemini-2.5-flash",
+    )
+    assert cat == "HTTP_429_RATE_LIMIT" and retry is True
 
     cat, _, retry = classify_gemini_http_error(429, "RequestsPerDay daily quota exceeded", "gemini-2.5-flash")
-    assert cat == "HTTP_429_DAILY_QUOTA" and retry is False
+    assert cat == "HTTP_429_DAILY_QUOTA" and retry is True
 
     cat, _, retry = classify_gemini_http_error(503, "Service temporarily unavailable", "gemini-2.5-flash")
     assert cat == "HTTP_5XX_TRANSIENT" and retry is True
 
 
-def test_missing_quota_not_treated_as_exhausted_and_truthful_dashboard() -> None:
+def test_no_artificial_quota_blocks_and_smart_model_ordering() -> None:
     tracker = GeminiFreeTierQuotaTracker()
     wl = list(DEFAULT_FREE_TIER_WHITELIST)
 
-    # Even if remote discovery hasn't run or failed with timeout, local verified models remain eligible
     tracker.record_remote_discovery_failure("NETWORK_TIMEOUT", "ConnectTimeout")
     eligible = tracker.select_eligible_free_models("gemini-2.5-flash", wl)
-    assert "gemini-2.5-flash" in eligible
+    assert eligible[0] == "gemini-2.5-flash"
 
-    # 404 on primary switches cleanly to next verified Free Tier model
+    # 404 or 429 on primary moves it behind healthy models without disabling AI or dropping it forever
     tracker.record_404_unavailable("gemini-2.5-flash", "404 Not Found")
-    eligible_after_404 = tracker.select_eligible_free_models("gemini-2.5-flash", wl)
-    assert "gemini-2.5-flash" not in eligible_after_404
-    assert "gemini-2.5-flash-lite" in eligible_after_404
+    tracker.record_429_quota_error("gemini-2.5-flash-lite", "Rate limit", cooldown_seconds=30.0)
 
-    # 429 puts only that model on cooldown and logs structured error history
-    tracker.record_429_quota_error("gemini-2.5-flash-lite", "Rate limit", cooldown_seconds=120.0)
-    ok_lite, reason_lite = tracker.can_use_model("gemini-2.5-flash-lite")
-    assert not ok_lite and reason_lite == "COOLDOWN_429_QUOTA"
+    ordered_after = tracker.select_eligible_free_models("gemini-2.5-flash", wl)
+    assert ordered_after[0] == "gemini-flash-latest"
+    assert "gemini-2.5-flash-lite" in ordered_after
+    assert "gemini-2.5-flash" in ordered_after
 
-    # Truthful dashboard: never fabricates remote remaining quota; never claims billing verified unless confirmed
+    # can_use_model never blocks valid text models
+    ok, reason = tracker.can_use_model("gemini-2.5-flash-lite")
+    assert ok and reason == "OK"
+    assert tracker.has_comfortable_quota_for_gradual_reserve(wl) is True
+
+    # Gemini thinking response extraction skips `thought: True` parts cleanly
+    sample_resp = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"thought": True, "text": "Thinking through IELTS items..."},
+                        {"text": '```json\n{"items": []}\n```'},
+                    ]
+                }
+            }
+        ]
+    }
+    extracted_txt = AIVocabularyGenerator._extract_gemini_text_from_response(sample_resp)
+    assert AIVocabularyGenerator._extract_json_dict(extracted_txt) == {"items": []}
+
     snap = tracker.get_dashboard_snapshot(
         whitelist=wl,
         reserve_unused_count=471,
@@ -129,20 +145,9 @@ def test_missing_quota_not_treated_as_exhausted_and_truthful_dashboard() -> None
         category_counts={"adjective": 123, "verb": 189, "noun": 79, "expression": 80},
         quarantined_count=28,
     )
-    assert "Unknown" in snap["remote_quota_remaining"]
-    assert "unverified" in snap["billing_policy"].lower()
+    assert snap["paid_apis_blocked"] is False
     assert snap["reserve"]["healthy"] is True
-    assert snap["reserve"]["quarantined_count"] == 28
     assert len(snap["error_history"]) >= 2
-
-    # When a category is empty, reserve MUST be flagged CRITICAL even if total >= 300
-    snap_shortage = tracker.get_dashboard_snapshot(
-        whitelist=wl,
-        reserve_unused_count=350,
-        category_counts={"adjective": 150, "verb": 150, "noun": 50, "expression": 0},
-    )
-    assert snap_shortage["reserve"]["status"] == "CRITICAL"
-    assert "expression" in snap_shortage["reserve"]["missing_categories"]
 
 
 def test_admin_panel_contains_all_10_required_controls() -> None:

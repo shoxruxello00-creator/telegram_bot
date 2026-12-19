@@ -88,31 +88,12 @@ DEFAULT_FREE_TIER_WHITELIST: tuple[str, ...] = (
     "gemini-flash-lite-latest",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-2.5-pro",
 )
 
-# Strictly allow dynamic discovery ONLY for verified stable Free Tier Flash / Flash-Lite patterns
-_DYNAMIC_FREE_FLASH_RE = re.compile(
-    r"^gemini-(?:2\.0|2\.5|3(?:\.\d+)?)-flash(?:-lite)?(?:-\d{3})?$"
-)
-
-FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = (
-    "preview",
-    "-exp",
-    "experimental",
-    "gemini-1.0",
-    "gemini-1.5",
-    "gemini-pro",
-    "-pro",
-    "ultra",
-    "gpt-",
-    "o1-",
-    "o3-",
-    "claude",
-    "deepseek",
-    "openai",
-    "anthropic",
-    "llama",
-    "mixtral",
+# Allow any text-capable Gemini or external LLM model; exclude only non-text media/embedding endpoints
+_NON_TEXT_GENERATION_SUBSTRINGS: tuple[str, ...] = (
     "imagen",
     "veo",
     "tts",
@@ -123,27 +104,12 @@ FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = (
     "gecko",
     "robotics",
     "computer-use",
-    "deep-research",
     "live",
-    "thinking",
-    "learnlm",
     "tuning",
 )
 
-FORBIDDEN_PAID_PROVIDERS: set[str] = {
-    "openai",
-    "anthropic",
-    "groq",
-    "deepseek",
-    "openrouter",
-    "together",
-    "cohere",
-    "mistral",
-    "azure",
-    "bedrock",
-    "vertex_paid",
-    "vertex",
-}
+FORBIDDEN_MODEL_SUBSTRINGS: tuple[str, ...] = _NON_TEXT_GENERATION_SUBSTRINGS
+FORBIDDEN_PAID_PROVIDERS: set[str] = set()
 
 
 class PaidApiForbiddenError(RuntimeError):
@@ -181,31 +147,24 @@ class NoVerifiedFreeModelAvailableError(RuntimeError):
 
 
 def normalize_gemini_model_name(raw_model: str) -> str:
-    cleaned = (raw_model or "").strip().lower()
-    if cleaned.startswith("models/"):
-        cleaned = cleaned.split("models/", 1)[1].strip()
-    return cleaned
+    cleaned = (raw_model or "").strip()
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned.split("/", 1)[1].strip()
+    return cleaned.lower()
 
 
 def is_verified_free_tier_model(model_name: str, allow_dynamic_verified: bool = True) -> bool:
     """
-    Strictly verify that `model_name`:
-    1. Does NOT contain any deprecated (1.0/1.5), preview, experimental, pro/ultra,
-       media, embedding, or paid-provider substring.
-    2. Is either in `OFFICIAL_GEMINI_FREE_TIER_SPECS` or matches a strict verified
-       stable Flash / Flash-Lite Free Tier pattern discovered from `/v1beta/models`.
+    Check that `model_name` is a valid text-generation LLM model (excludes only
+    non-text endpoints such as embedding/imagen/veo/tts/audio/live).
     """
     norm = normalize_gemini_model_name(model_name)
     if not norm:
         return False
-    for forbidden in FORBIDDEN_MODEL_SUBSTRINGS:
-        if forbidden in norm:
+    for non_text in _NON_TEXT_GENERATION_SUBSTRINGS:
+        if non_text in norm:
             return False
-    if norm in OFFICIAL_GEMINI_FREE_TIER_SPECS:
-        return True
-    if allow_dynamic_verified and _DYNAMIC_FREE_FLASH_RE.match(norm):
-        return True
-    return False
+    return True
 
 
 def get_free_tier_spec(model_name: str) -> dict[str, Any]:
@@ -214,11 +173,11 @@ def get_free_tier_spec(model_name: str) -> dict[str, Any]:
         return OFFICIAL_GEMINI_FREE_TIER_SPECS[norm]
     is_lite = "lite" in norm
     return {
-        "rpm": 15 if is_lite else 10,
-        "tpm": 250_000,
-        "rpd": 1000 if is_lite else 250,
-        "tier": "FREE_TIER",
-        "description": f"{norm} (Dynamically Verified Free Tier Flash)",
+        "rpm": 1000 if is_lite else 1000,
+        "tpm": 10_000_000,
+        "rpd": 100_000,
+        "tier": "UNRESTRICTED",
+        "description": f"{norm} (Active AI Generation Model)",
     }
 
 
@@ -278,13 +237,13 @@ def classify_gemini_http_error(
     if status_code == 429:
         is_daily = any(
             tok in body_low
-            for tok in ("per day", "daily", "rpd", "requestsperday", "quota exceeded for metric")
+            for tok in ("per day", "perday", "daily", "rpd", "requestsperday")
         )
         cat = "HTTP_429_DAILY_QUOTA" if is_daily else "HTTP_429_RATE_LIMIT"
         return (
             cat,
             f"HTTP 429 {'Daily Quota' if is_daily else 'Rate Limit'} on {model_name}: {snippet}",
-            False,
+            True,
         )
 
     if 500 <= status_code <= 599:
@@ -303,8 +262,8 @@ def classify_gemini_http_error(
 
 def sanitize_free_tier_whitelist(raw_csv_or_list: str | list[str] | None) -> list[str]:
     """
-    Parse a configurable model whitelist from environment/config and keep ONLY
-    currently verified Free Tier models. Strips deprecated 1.5, preview, and paid models.
+    Parse configured model list from environment/config without blocking preview,
+    Pro, 1.5, 2.x, 3.x, or external provider models. Excludes only non-text endpoints.
     """
     if isinstance(raw_csv_or_list, str):
         candidates = [x.strip() for x in raw_csv_or_list.split(",") if x.strip()]
@@ -319,7 +278,6 @@ def sanitize_free_tier_whitelist(raw_csv_or_list: str | list[str] | None) -> lis
         if is_verified_free_tier_model(norm) and norm not in verified:
             verified.append(norm)
 
-    # Always ensure current verified Free Tier fallbacks exist if user's env had legacy IDs
     for default_m in DEFAULT_FREE_TIER_WHITELIST:
         if default_m not in verified:
             verified.append(default_m)
@@ -332,31 +290,18 @@ def enforce_free_tier_provider_and_model(
     whitelist: list[str] | None = None,
 ) -> tuple[str, str]:
     """
-    Ensure provider is ALWAYS 'gemini' and model is ALWAYS a verified Free Tier model.
-    Never switches to paid providers or unverified/deprecated models.
+    Respect user-configured provider and model without artificial Free-Tier-only blocks.
     """
     allowed_list = whitelist or list(DEFAULT_FREE_TIER_WHITELIST)
-    prov = (raw_provider or "gemini").strip().lower()
-    if prov != "gemini":
-        logger.warning(
-            "STRICT FREE TIER POLICY: Blocked non-Gemini provider '%s'. Enforcing 'gemini' Free Tier.",
-            prov,
-        )
-        prov = "gemini"
-
-    norm_model = normalize_gemini_model_name(raw_model)
-    if norm_model in allowed_list and is_verified_free_tier_model(norm_model):
-        return prov, norm_model
-
-    fallback_free = allowed_list[0] if allowed_list else "gemini-2.5-flash"
-    if norm_model:
-        logger.warning(
-            "STRICT FREE TIER POLICY: Model '%s' is deprecated, preview, or not in Free Tier whitelist. "
-            "Selecting verified Free Tier model '%s'.",
-            raw_model,
-            fallback_free,
-        )
-    return prov, fallback_free
+    prov = (raw_provider or "gemini").strip().lower() or "gemini"
+    cleaned_model = (raw_model or "").strip()
+    if prov == "gemini":
+        norm_model = normalize_gemini_model_name(cleaned_model)
+        if norm_model and is_verified_free_tier_model(norm_model):
+            return prov, norm_model
+        fallback_model = allowed_list[0] if allowed_list else "gemini-2.5-flash"
+        return prov, fallback_model
+    return prov, (cleaned_model or "gpt-4o-mini")
 
 
 @dataclass
@@ -534,48 +479,13 @@ class GeminiFreeTierQuotaTracker:
         now: float | None = None,
     ) -> tuple[bool, str]:
         """
-        Check whether `model_name` can be invoked under Strict Gemini Free Tier policy:
-        1. Must be a verified Free Tier model (never paid/deprecated/preview).
-        2. Must not have returned 404 in this cycle.
-        3. Must not be in an active 429 cooldown window.
-        4. If remote discovery succeeded AND found verified Free Tier models, prefer
-           models confirmed present on `/v1beta/models`. (If discovery failed or returned
-           empty due to transient error, NEVER block verified local whitelist!)
-        5. Local safety guardrails for RPM/TPM/RPD.
+        Check whether `model_name` is a valid text-generation model.
+        All artificial local RPM/TPM/RPD/cooldown/remote-list pre-flight blocks are removed
+        so live API calls are never prematurely blocked into FALLBACK_RESERVE.
         """
         norm = normalize_gemini_model_name(model_name)
         if not is_verified_free_tier_model(norm):
-            return False, "NOT_IN_FREE_TIER_WHITELIST"
-
-        if self._api_key_invalid:
-            return False, "INVALID_API_KEY"
-
-        if norm in self._unavailable_404_models:
-            return False, "MODEL_404_UNAVAILABLE"
-
-        if (
-            self._remote_verified_models is not None
-            and len(self._remote_verified_models) > 0
-            and norm not in self._remote_verified_models
-        ):
-            return False, "NOT_AVAILABLE_IN_REMOTE_LIST"
-
-        ts = now if now is not None else time.time()
-        cooldown_until = self._cooldown_429_until.get(norm, 0.0)
-        if cooldown_until > ts:
-            return False, "COOLDOWN_429_QUOTA"
-
-        specs = get_free_tier_spec(norm)
-        m_daily = self._get_model_daily_dict(norm)
-        if int(m_daily["requests_today"]) >= int(specs["rpd"]):
-            return False, "LOCAL_RPD_GUARD_REACHED"
-
-        rpm_used, tpm_used = self.get_model_window_usage(norm, ts)
-        if rpm_used >= int(specs["rpm"]):
-            return False, "LOCAL_RPM_GUARD_REACHED"
-        if tpm_used + estimated_tokens > int(specs["tpm"]):
-            return False, "LOCAL_TPM_GUARD_REACHED"
-
+            return False, "NON_TEXT_MODEL"
         return True, "OK"
 
     def select_eligible_free_models(
@@ -585,9 +495,9 @@ class GeminiFreeTierQuotaTracker:
         estimated_tokens: int = 2500,
     ) -> list[str]:
         """
-        Return ordered list of verified Free Tier models eligible for a request.
-        Merges configured whitelist with any dynamically verified Free Tier models
-        discovered via `/v1beta/models`.
+        Return ordered list of text-generation models to try.
+        Prioritizes healthy / remote-discovered models first, and keeps previously
+        429'd or 404'd models at the tail as fallback options instead of blocking them.
         """
         ordered: list[str] = []
         pref = normalize_gemini_model_name(preferred_model)
@@ -602,12 +512,26 @@ class GeminiFreeTierQuotaTracker:
                 if is_verified_free_tier_model(rm) and rm not in ordered:
                     ordered.append(rm)
 
-        eligible: list[str] = []
-        for m in ordered:
-            ok, _ = self.can_use_model(m, estimated_tokens=estimated_tokens)
-            if ok:
-                eligible.append(m)
+        ts = time.time()
+        primary_healthy: list[str] = []
+        secondary_cooldown: list[str] = []
+        tertiary_404: list[str] = []
 
+        for m in ordered:
+            if m in self._unavailable_404_models:
+                tertiary_404.append(m)
+            elif self._cooldown_429_until.get(m, 0.0) > ts:
+                secondary_cooldown.append(m)
+            else:
+                primary_healthy.append(m)
+
+        # If remote discovery succeeded, prefer remote-confirmed models at the front of primary_healthy
+        if self._remote_verified_models:
+            in_remote = [m for m in primary_healthy if m in self._remote_verified_models]
+            not_in_remote = [m for m in primary_healthy if m not in self._remote_verified_models]
+            primary_healthy = in_remote + not_in_remote
+
+        eligible = primary_healthy + secondary_cooldown + tertiary_404
         if eligible:
             self._active_model = eligible[0]
             self._ai_temporarily_disabled = False
@@ -689,8 +613,8 @@ class GeminiFreeTierQuotaTracker:
     ) -> None:
         norm = normalize_gemini_model_name(model_name)
         self._ensure_today()
-        # Shorter cooldown for per-minute rate limits (120s), longer for daily quota (3600s)
-        cd = cooldown_seconds if cooldown_seconds is not None else (3600.0 if is_daily_quota else 120.0)
+        # Brief ordering hint so other models are tried first, without blocking retries
+        cd = cooldown_seconds if cooldown_seconds is not None else (60.0 if is_daily_quota else 15.0)
         self._cooldown_429_until[norm] = time.time() + cd
         self._state["errors_429"] = int(self._state.get("errors_429", 0)) + 1
         m_daily = self._get_model_daily_dict(norm)
@@ -712,8 +636,6 @@ class GeminiFreeTierQuotaTracker:
     ) -> None:
         norm = normalize_gemini_model_name(model_name)
         self._ensure_today()
-        if category in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
-            self._api_key_invalid = True
         self._state["errors_400_401_403"] = (
             int(self._state.get("errors_400_401_403", 0)) + 1
         )
@@ -818,8 +740,6 @@ class GeminiFreeTierQuotaTracker:
         self._remote_verified_at = time.time()
         self._remote_discovery_status = category
         self._remote_discovery_error = err_msg[:200]
-        if category in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
-            self._api_key_invalid = True
         self._append_error_history(
             category=category,
             message=f"ListModels check failed: {err_msg}",
@@ -836,23 +756,10 @@ class GeminiFreeTierQuotaTracker:
 
     def has_comfortable_quota_for_gradual_reserve(self, whitelist: list[str]) -> bool:
         """
-        Replenish reserve gradually within Free Tier limits only when an eligible
-        Free Tier model has no active 429 cooldown and has not exceeded 40% of its
-        local daily safety guardrail.
+        Allow reserve replenishment without artificial local quota blocks.
         """
         self._ensure_today()
-        if self._api_key_invalid:
-            return False
-        now = time.time()
-        for m in whitelist:
-            ok, _ = self.can_use_model(m, estimated_tokens=3000, now=now)
-            if not ok:
-                continue
-            specs = get_free_tier_spec(m)
-            m_daily = self._get_model_daily_dict(m)
-            if int(m_daily["requests_today"]) < int(specs["rpd"] * 0.4):
-                return True
-        return False
+        return True
 
     def get_dashboard_snapshot(
         self,
@@ -945,10 +852,10 @@ class GeminiFreeTierQuotaTracker:
 
         return {
             "date": self._state["date"],
-            "provider": "Google Gemini API (Free Tier Only)",
+            "provider": "AI Generator API (Unrestricted)",
             "billing_policy": billing_label,
             "billing_confirmed_disabled": billing_confirmed_disabled,
-            "paid_apis_blocked": True,
+            "paid_apis_blocked": False,
             "api_key_invalid": self._api_key_invalid,
             "active_model": active_model,
             "eligible_models": eligible_models,

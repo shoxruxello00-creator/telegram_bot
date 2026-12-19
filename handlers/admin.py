@@ -869,10 +869,10 @@ async def admin_callback_handler(
         )
 
         text = (
-            f"🤖 <b>GEMINI FREE TIER — API HOLATI</b>\n"
+            f"🤖 <b>AI GENERATOR — API HOLATI</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"💳 Siyosat: <b>{html.escape(snap['billing_policy'])}</b>\n"
-            f"🛡 Pullik API/modellar bloklangan: <b>Ha ✅</b>\n"
+            f"💳 Siyosat: <b>To‘siqlarsiz (barcha modellar va provayderlar ruxsat etilgan)</b>\n"
+            f"🛡 API cheklovlari: <b>Olib tashlangan ✅</b>\n"
             f"📡 AI Holati: <b>{ai_state_str}</b>\n"
             f"🧠 Faol Free Tier Model: <code>{html.escape(snap['active_model'])}</code>\n"
             f"🔎 Remote Discovery (<code>/v1beta/models</code>): <b>{html.escape(snap['remote_discovery_status'])}</b>\n"
@@ -945,10 +945,10 @@ async def admin_callback_handler(
             else ""
         )
         text = (
-            f"🆓 <b>TASDIQLANGAN BEPUL GEMINI MODELLAR</b>\n"
+            f"🆓 <b>MAVJUD AI MODELLAR RO‘YXATI</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
             f"🔎 Discovery holati: <b>{html.escape(snap['remote_discovery_status'])}</b>{disc_err}\n"
-            f"🛡 Pullik modellar (Pro/Ultra/OpenAI/Anthropic): <b>BLOKLANGAN ✅</b>\n\n"
+            f"🛡 Barcha modellar (Flash / Pro / Preview / External API): <b>RUXSAT ETILGAN ✅</b>\n\n"
             + ("\n\n".join(model_rows) if model_rows else "<i>Tasdiqlangan model topilmadi.</i>")
         )
         kb = InlineKeyboardMarkup(

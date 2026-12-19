@@ -117,11 +117,18 @@ class Config:
     )
 
     AI_PROVIDER: str = field(
-        default_factory=lambda: "gemini"
+        default_factory=lambda: _clean_env("AI_PROVIDER", "gemini").lower() or "gemini"
     )
     AI_API_KEY: str = field(
-        default_factory=lambda: _clean_env("GEMINI_API_KEY", "")
-        or _clean_env("AI_API_KEY", "")
+        default_factory=lambda: (
+            _clean_env("GEMINI_API_KEY", "")
+            or _clean_env("AI_API_KEY", "")
+            or _clean_env("GOOGLE_API_KEY", "")
+            or _clean_env("OPENAI_API_KEY", "")
+            or _clean_env("GROQ_API_KEY", "")
+            or _clean_env("DEEPSEEK_API_KEY", "")
+            or _clean_env("OPENROUTER_API_KEY", "")
+        )
     )
     GEMINI_FREE_TIER_MODELS: tuple[str, ...] = field(
         default_factory=lambda: tuple(
@@ -131,23 +138,17 @@ class Config:
             ).sanitize_free_tier_whitelist(
                 _clean_env(
                     "GEMINI_FREE_TIER_MODELS",
-                    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-flash-latest,gemini-flash-lite-latest,gemini-2.0-flash,gemini-2.0-flash-lite",
+                    "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-flash-latest,gemini-flash-lite-latest,gemini-2.0-flash,gemini-2.0-flash-lite,gemini-1.5-flash,gemini-2.5-pro",
                 )
             )
         )
     )
     AI_MODEL: str = field(
-        default_factory=lambda: __import__(
-            "services.gemini_free_tier_policy",
-            fromlist=["enforce_free_tier_provider_and_model"],
-        ).enforce_free_tier_provider_and_model(
-            _clean_env("AI_PROVIDER", "gemini"),
-            _clean_env("AI_MODEL", "gemini-2.5-flash"),
-        )[1]
+        default_factory=lambda: _clean_env("AI_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash"
     )
-    AI_BASE_URL: str = field(default_factory=lambda: "")
-    GEMINI_FREE_TIER_ONLY: bool = True
-    GEMINI_BILLING_DISABLED: bool = True
+    AI_BASE_URL: str = field(default_factory=lambda: _clean_env("AI_BASE_URL", ""))
+    GEMINI_FREE_TIER_ONLY: bool = False
+    GEMINI_BILLING_DISABLED: bool = False
     GEMINI_BILLING_CONFIRMED_DISABLED: bool = field(
         default_factory=lambda: _clean_env("GEMINI_BILLING_CONFIRMED_DISABLED", "").lower()
         in {"1", "true", "yes", "confirmed"}

@@ -513,13 +513,23 @@ class GenerationResult:
 
 class AIVocabularyGenerator:
     """
-    STRICT GEMINI FREE TIER — ZERO COST POLICY + 3/3/2/2 Advanced Vocabulary Generator.
-    - Exclusively uses officially supported Google AI Studio Free Tier Gemini models.
-    - Never calls paid models or paid API providers.
+    3/3/2/2 Advanced Vocabulary Generator without artificial API restrictions.
+    - Supports Gemini (all Flash, Flash-Lite, Pro, Preview, 1.5/2.x/3.x models) as well as
+      OpenAI-compatible providers (OpenAI, Groq, DeepSeek, OpenRouter, Together) and Anthropic.
+    - Automatically rotates across all available models on 404 / 429 / 400 / 403 / 5xx errors
+      instead of prematurely aborting into FALLBACK_RESERVE.
     - Enforces 3 adjectives + 3 verbs + 2 nouns + 2 expressions (0% standalone phrasal verbs).
     - Persists partial lessons (e.g. 9/10) in `daily_lesson_drafts` so valid items are NEVER lost.
-    - Seamlessly completes missing slots from PostgreSQL reserve and `data/advanced_vocabulary.json`.
+    - Uses PostgreSQL reserve and `data/advanced_vocabulary.json` strictly as a final safety net.
     """
+
+    _OPENAI_COMPAT_BASE_URLS: dict[str, str] = {
+        "openai": "https://api.openai.com/v1",
+        "groq": "https://api.groq.com/openai/v1",
+        "deepseek": "https://api.deepseek.com/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+        "together": "https://api.together.xyz/v1",
+    }
 
     def __init__(self) -> None:
         self.whitelist: list[str] = sanitize_free_tier_whitelist(
@@ -531,6 +541,7 @@ class AIVocabularyGenerator:
             self.whitelist,
         )
         self.api_key = settings.AI_API_KEY
+        self.base_url = getattr(settings, "AI_BASE_URL", "")
 
     def _has_valid_api_key(self) -> bool:
         if not self.api_key:
@@ -546,26 +557,15 @@ class AIVocabularyGenerator:
         return self.api_key.upper() not in placeholder_tokens
 
     def _assert_zero_cost_free_tier_policy(self, model_name: str) -> str:
-        if self.provider != "gemini":
-            raise PaidApiForbiddenError(
-                f"ZERO COST POLICY VIOLATION: Provider '{self.provider}' is forbidden. "
-                "Only Google Gemini Free Tier is permitted."
-            )
-        norm = normalize_gemini_model_name(model_name)
-        if not is_verified_free_tier_model(norm):
-            raise PaidApiForbiddenError(
-                f"ZERO COST POLICY VIOLATION: Model '{model_name}' is not a verified Free Tier Gemini model."
-            )
-        return norm
+        """Normalize model name without blocking paid/preview/pro models or external providers."""
+        return normalize_gemini_model_name(model_name) or model_name.strip()
 
     async def verify_remote_free_models_if_needed(self, force: bool = False) -> list[str]:
         """
-        Discover available models through the official Google Gemini API (`/v1beta/models`),
-        filtering strictly to verified Free Tier Flash/Flash-Lite models.
-        Accurately classifies 400/401/403/429/5xx/network errors without confusing
-        missing quota metadata with quota exhaustion.
+        Discover available text-generation models through `/v1beta/models` when using Gemini,
+        without filtering out preview, Pro, 1.5, 2.x, or 3.x models.
         """
-        if not self._has_valid_api_key() or httpx is None:
+        if self.provider != "gemini" or not self._has_valid_api_key() or httpx is None:
             return gemini_quota_tracker.select_eligible_free_models(
                 self.model, self.whitelist
             )
@@ -582,7 +582,7 @@ class AIVocabularyGenerator:
                 if resp.status_code == 200:
                     payload = resp.json()
                     all_models = payload.get("models", []) or []
-                    remote_free: set[str] = set()
+                    remote_models: set[str] = set()
                     for m_obj in all_models:
                         raw_name = str(m_obj.get("name", ""))
                         methods = m_obj.get("supportedGenerationMethods", []) or []
@@ -591,17 +591,17 @@ class AIVocabularyGenerator:
                             "generateContent" in methods
                             and is_verified_free_tier_model(norm, allow_dynamic_verified=True)
                         ):
-                            remote_free.add(norm)
+                            remote_models.add(norm)
                             if norm not in self.whitelist:
                                 self.whitelist.append(norm)
                     gemini_quota_tracker.set_remote_verified_models(
-                        remote_free, total_remote_models=len(all_models)
+                        remote_models, total_remote_models=len(all_models)
                     )
                     logger.info(
-                        "Gemini ListModels verified %d Free Tier models out of %d total: %s",
-                        len(remote_free),
+                        "Gemini ListModels discovered %d text-generation models out of %d total: %s",
+                        len(remote_models),
                         len(all_models),
-                        sorted(remote_free),
+                        sorted(remote_models),
                     )
                 else:
                     cat, summary, _ = classify_gemini_http_error(
@@ -615,7 +615,7 @@ class AIVocabularyGenerator:
             gemini_quota_tracker.record_remote_discovery_failure(
                 "NETWORK_TIMEOUT", str(exc)
             )
-            logger.warning("Gemini ListModels network error (keeping local verified whitelist): %s", exc)
+            logger.warning("Gemini ListModels network error (keeping local model list): %s", exc)
 
         return gemini_quota_tracker.select_eligible_free_models(
             self.model, self.whitelist
@@ -699,29 +699,128 @@ class AIVocabularyGenerator:
             "- `correct_option`: Integer 0–3 matching `advanced_word`."
         )
 
+    async def _call_openai_compatible_api(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        est_tokens: int,
+    ) -> dict[str, Any]:
+        """Call any OpenAI-compatible or Anthropic endpoint without provider restrictions."""
+        if httpx is None:
+            raise RuntimeError("httpx client is not available in this environment.")
+
+        prov = (self.provider or "openai").strip().lower()
+        model_id = (self.model or "gpt-4o-mini").strip()
+
+        if prov == "anthropic":
+            url = (self.base_url.rstrip("/") if self.base_url else "https://api.anthropic.com/v1") + "/messages"
+            headers = {
+                "x-api-key": self.api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            payload = {
+                "model": model_id,
+                "max_tokens": 4096,
+                "temperature": 0.7,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            gemini_quota_tracker.record_request_start(model_id, estimated_tokens=est_tokens)
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+                gemini_quota_tracker.record_request_success(model_id, actual_tokens=est_tokens)
+                blocks = data.get("content", []) or []
+                text_parts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("text")]
+                return self._extract_json_dict("\n".join(text_parts) or "{}")
+
+        base = (
+            self.base_url.rstrip("/")
+            if self.base_url
+            else self._OPENAI_COMPAT_BASE_URLS.get(prov, "https://api.openai.com/v1")
+        )
+        url = f"{base}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.7,
+        }
+        gemini_quota_tracker.record_request_start(model_id, estimated_tokens=est_tokens)
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code == 400 and "response_format" in resp.text:
+                payload.pop("response_format", None)
+                resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            usage = data.get("usage", {}) or {}
+            actual_tokens = int(usage.get("total_tokens") or est_tokens)
+            gemini_quota_tracker.record_request_success(model_id, actual_tokens=actual_tokens)
+            raw_content = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "{}")
+            )
+            return self._extract_json_dict(raw_content or "{}")
+
+    @staticmethod
+    def _extract_gemini_text_from_response(data: dict[str, Any]) -> str:
+        """
+        Safely extract JSON text from Gemini responses, skipping internal `thought` parts
+        emitted by Gemini 2.5 / Gemini 3 thinking models.
+        """
+        candidates = data.get("candidates") or []
+        if not candidates or not isinstance(candidates[0], dict):
+            return "{}"
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        non_thought_texts = [
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought") and p.get("text")
+        ]
+        if non_thought_texts:
+            return "\n".join(non_thought_texts)
+        all_texts = [
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and p.get("text")
+        ]
+        return "\n".join(all_texts) if all_texts else "{}"
+
     async def _call_ai_api(
         self,
         needed_by_category: dict[str, int],
         excluded_expressions: list[str],
     ) -> dict[str, Any]:
         """
-        Call Google AI Studio Gemini Free Tier API exclusively.
-        - Classifies HTTP 400, 401, 403, 404, 429, 5xx, and timeouts accurately.
-        - Never retries permanent config errors (400/401/403/invalid key).
-        - On 404: immediately switches to next verified Free Tier model.
-        - On 429: stops retries immediately and raises FreeTierQuotaExhaustedError.
-        - On 5xx / timeout: bounded exponential backoff with jitter (max 2 retries).
+        Call configured AI API without artificial provider/model/quota barriers.
+        - Supports Gemini as well as OpenAI, Groq, DeepSeek, OpenRouter, Together, and Anthropic.
+        - For Gemini: automatically rotates through ALL candidate models on 404, 429, 400,
+          403, 5xx, timeout, or malformed JSON instead of aborting on the first model error.
         """
-        if self.provider != "gemini":
-            raise PaidApiForbiddenError(
-                f"Paid or non-Gemini provider '{self.provider}' is strictly prohibited."
-            )
         if httpx is None:
             raise RuntimeError("httpx client is not available in this environment.")
 
         system_prompt = self._build_system_prompt()
         user_prompt = self._build_user_prompt(needed_by_category, excluded_expressions)
         est_tokens = max(800, (len(system_prompt) + len(user_prompt)) // 4 + 1200)
+
+        if (self.provider or "gemini").strip().lower() != "gemini":
+            return await self._call_openai_compatible_api(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                est_tokens=est_tokens,
+            )
 
         await self.verify_remote_free_models_if_needed()
         candidate_models = gemini_quota_tracker.select_eligible_free_models(
@@ -730,12 +829,13 @@ class AIVocabularyGenerator:
             estimated_tokens=est_tokens,
         )
         if not candidate_models:
-            reason = gemini_quota_tracker.diagnose_unavailability(self.whitelist)
-            gemini_quota_tracker.mark_ai_temporarily_disabled(
-                reason, category="NO_VERIFIED_FREE_MODEL"
-            )
-            raise NoVerifiedFreeModelAvailableError(reason)
+            candidate_models = [normalize_gemini_model_name(self.model) or "gemini-2.5-flash"]
 
+        base_gemini_url = (
+            self.base_url.rstrip("/")
+            if self.base_url
+            else "https://generativelanguage.googleapis.com/v1beta"
+        )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"parts": [{"text": user_prompt}]}],
@@ -749,120 +849,130 @@ class AIVocabularyGenerator:
             "Content-Type": "application/json",
         }
 
-        async with httpx.AsyncClient(timeout=45.0) as http_client:
+        last_err_summary: str = "No Gemini models succeeded."
+        saw_quota_429 = False
+
+        async with httpx.AsyncClient(timeout=60.0) as http_client:
             for model_name in candidate_models:
                 verified_model = self._assert_zero_cost_free_tier_policy(model_name)
-                can_run, quota_reason = gemini_quota_tracker.can_use_model(
-                    verified_model, estimated_tokens=est_tokens
-                )
-                if not can_run:
-                    logger.info(
-                        "Skipping Free Tier model '%s' (%s)", verified_model, quota_reason
-                    )
-                    continue
+                url = f"{base_gemini_url}/models/{verified_model}:generateContent"
 
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/models/"
-                    f"{verified_model}:generateContent"
-                )
-
-                # Bounded exponential backoff ONLY for transient 5xx/network errors (max 2 retries)
-                for transient_attempt in range(3):
+                for transient_attempt in range(2):
                     gemini_quota_tracker.record_request_start(
                         verified_model, estimated_tokens=est_tokens
                     )
                     try:
                         resp = await http_client.post(url, headers=headers, json=payload)
                     except Exception as net_exc:
+                        last_err_summary = f"Network/timeout error on {verified_model}: {net_exc}"
                         gemini_quota_tracker.record_transient_or_network_error(
                             verified_model, "NETWORK_TIMEOUT", str(net_exc)
                         )
-                        if transient_attempt < 2:
-                            delay = (0.5 * (2**transient_attempt)) + random.uniform(0.05, 0.25)
-                            await asyncio.sleep(delay)
+                        if transient_attempt < 1:
+                            await asyncio.sleep(0.6 + random.uniform(0.05, 0.25))
                             continue
-                        raise GeminiTransientError(
-                            f"Network/timeout error on {verified_model}: {net_exc}",
-                            error_code="NETWORK_TIMEOUT",
-                        ) from net_exc
+                        logger.warning("%s — trying next model.", last_err_summary)
+                        break
 
                     if resp.status_code == 200:
                         data = resp.json()
                         usage_meta = data.get("usageMetadata", {}) or {}
                         actual_tokens = int(usage_meta.get("totalTokenCount") or est_tokens)
+                        text_out = self._extract_gemini_text_from_response(data)
+                        try:
+                            parsed_json = self._extract_json_dict(text_out)
+                        except Exception as parse_exc:
+                            last_err_summary = f"Malformed JSON from {verified_model}: {parse_exc}"
+                            gemini_quota_tracker.record_other_error(
+                                verified_model, last_err_summary, is_validation=True
+                            )
+                            if transient_attempt < 1:
+                                continue
+                            break
                         gemini_quota_tracker.record_request_success(
                             verified_model, actual_tokens=actual_tokens
                         )
                         self.model = verified_model
-                        text_out = (
-                            data.get("candidates", [{}])[0]
-                            .get("content", {})
-                            .get("parts", [{}])[0]
-                            .get("text", "{}")
-                        )
-                        return self._extract_json_dict(text_out)
+                        return parsed_json
 
                     cat, summary, is_retryable = classify_gemini_http_error(
                         resp.status_code, resp.text, verified_model
                     )
+                    last_err_summary = summary
 
                     if resp.status_code == 404:
                         gemini_quota_tracker.record_404_unavailable(verified_model, summary)
                         logger.warning(
-                            "Gemini Free Tier model '%s' returned 404. Trying next verified Free Tier model.",
+                            "Gemini model '%s' returned 404. Trying next model.",
                             verified_model,
                         )
-                        break  # try next verified model
+                        break
 
                     if resp.status_code == 429:
+                        saw_quota_429 = True
                         is_daily = cat == "HTTP_429_DAILY_QUOTA"
                         gemini_quota_tracker.record_429_quota_error(
                             verified_model, summary, is_daily_quota=is_daily
                         )
                         logger.warning(
-                            "Gemini Free Tier model '%s' returned %s. Stopping retries and falling back to reserve.",
+                            "Gemini model '%s' returned %s. Rotating to next available model.",
                             verified_model,
                             cat,
                         )
-                        raise FreeTierQuotaExhaustedError(summary, is_daily_quota=is_daily)
+                        break
 
                     if resp.status_code in (400, 401, 403):
                         gemini_quota_tracker.record_auth_or_config_error(
                             verified_model, cat, summary, http_status=resp.status_code
                         )
-                        logger.error("Permanent Gemini config/auth error (%s): %s", cat, summary)
-                        raise GeminiConfigurationError(
-                            summary, error_code=cat, http_status=resp.status_code
+                        if cat in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
+                            logger.error("Invalid Gemini API key (%s): %s", cat, summary)
+                            raise GeminiConfigurationError(
+                                summary, error_code=cat, http_status=resp.status_code
+                            )
+                        logger.warning(
+                            "Gemini model '%s' returned %s. Trying next candidate model.",
+                            verified_model,
+                            cat,
                         )
+                        break
 
                     if is_retryable:
                         gemini_quota_tracker.record_transient_or_network_error(
                             verified_model, cat, summary, http_status=resp.status_code
                         )
-                        if transient_attempt < 2:
-                            delay = (0.5 * (2**transient_attempt)) + random.uniform(0.05, 0.25)
-                            await asyncio.sleep(delay)
+                        if transient_attempt < 1:
+                            await asyncio.sleep(0.6 + random.uniform(0.05, 0.25))
                             continue
-                        raise GeminiTransientError(
-                            summary, error_code=cat, http_status=resp.status_code
-                        )
+                        break
 
                     gemini_quota_tracker.record_other_error(verified_model, summary, category=cat)
-                    resp.raise_for_status()
+                    break
 
-        reason = gemini_quota_tracker.diagnose_unavailability(self.whitelist)
-        gemini_quota_tracker.mark_ai_temporarily_disabled(
-            reason, category="NO_VERIFIED_FREE_MODEL"
-        )
-        raise NoVerifiedFreeModelAvailableError(reason)
+        if saw_quota_429:
+            raise FreeTierQuotaExhaustedError(last_err_summary, is_daily_quota=False)
+        raise GeminiTransientError(last_err_summary, error_code="ALL_MODELS_FAILED")
 
     @staticmethod
     def _extract_json_dict(raw_text: str) -> dict[str, Any]:
-        cleaned = raw_text.strip()
+        cleaned = (raw_text or "").strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
             cleaned = re.sub(r"\s*```$", "", cleaned)
-        parsed = json.loads(cleaned)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            # Fallback: locate outermost JSON object or array if model added prose
+            obj_match = re.search(r"\{[\s\S]*\}", cleaned)
+            arr_match = re.search(r"\[[\s\S]*\]", cleaned)
+            candidate_str = (
+                obj_match.group(0)
+                if obj_match
+                else (arr_match.group(0) if arr_match else "")
+            )
+            if not candidate_str:
+                raise
+            parsed = json.loads(candidate_str)
         if isinstance(parsed, list):
             return {"items": parsed}
         if isinstance(parsed, dict):
@@ -1479,7 +1589,7 @@ class AIVocabularyGenerator:
         session: Any,
         target_date: date | None = None,
         word_count: int | None = None,
-        max_retries: int = 2,
+        max_retries: int = 4,
         bot: Any = None,
     ) -> GenerationResult:
         """
@@ -1576,7 +1686,7 @@ class AIVocabularyGenerator:
                 accepted_items.append(v)
                 preserved_from_draft += 1
 
-        # 5. Try Gemini Free Tier API ONLY for missing slots
+        # 5. Try AI API for all missing slots across multiple retries without premature policy aborts
         if sum(remaining_quotas.values()) > 0 and self._has_valid_api_key():
             for attempt in range(1, max_retries + 1):
                 if sum(remaining_quotas.values()) <= 0:
@@ -1600,7 +1710,7 @@ class AIVocabularyGenerator:
                             continue
                         try:
                             raw_copy = dict(raw_item)
-                            raw_copy["source_type"] = "gemini_free"
+                            raw_copy["source_type"] = "ai_generated"
                             validated = self.validate_and_sanitize_item(
                                 raw_copy,
                                 for_daily_distribution=True,
@@ -1629,21 +1739,19 @@ class AIVocabularyGenerator:
                         remaining_quotas[cat] -= 1
                         accepted_items.append(validated)
 
-                except (
-                    FreeTierQuotaExhaustedError,
-                    NoVerifiedFreeModelAvailableError,
-                    GeminiConfigurationError,
-                    PaidApiForbiddenError,
-                ) as stop_err:
-                    # Immediate stop without pointless retries; fall back to PG reserve / offline
-                    last_error = str(stop_err)
-                    logger.warning("Stopping Gemini attempts (%s); using reserve/offline.", last_error)
-                    break
+                except GeminiConfigurationError as auth_err:
+                    last_error = str(auth_err)
+                    if auth_err.error_code in {"INVALID_API_KEY", "HTTP_401_AUTH_ERROR"}:
+                        logger.error("Stopping AI attempts due to invalid API key: %s", last_error)
+                        break
+                    logger.warning("AI config error (attempt %d): %s", attempt, last_error)
                 except Exception as api_err:
-                    last_error = f"Gemini Free Tier error (attempt {attempt}): {api_err}"
+                    last_error = f"AI generation error (attempt {attempt}): {api_err}"
                     logger.warning(last_error)
+                    if attempt < max_retries:
+                        await asyncio.sleep(1.0 + 0.5 * attempt)
         elif sum(remaining_quotas.values()) > 0:
-            last_error = "GEMINI_API_KEY not configured; assembling daily lesson from PostgreSQL reserve / offline dataset."
+            last_error = "AI_API_KEY / GEMINI_API_KEY not configured; assembling daily lesson from PostgreSQL reserve / offline dataset."
 
         # 6. Fill missing slots from eligible unquarantined PostgreSQL reserve
         if sum(remaining_quotas.values()) > 0:
